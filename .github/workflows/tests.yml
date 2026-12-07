@@ -1,0 +1,22 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 编译检查
+        run: python -m py_compile pixel_watch.py tests/test_engine.py tests/test_integration.py tests/test_ui.py
+
+      - name: 引擎 / 配置 / 计划逻辑测试
+        run: python tests/test_engine.py

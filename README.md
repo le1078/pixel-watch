@@ -1,6 +1,18 @@
 # Pixel Watch · 屏幕像素监测 + 自动点击联动
 
+[![tests](https://github.com/le1078/pixel-watch/actions/workflows/tests.yml/badge.svg)](https://github.com/le1078/pixel-watch/actions/workflows/tests.yml)
+
 给告警平台用的桌面小工具：**在屏幕上框一块区域 → 盯着它 → 一变就弹超大纯色提示 / 响提示音 / 自动点某个位置。**
+
+## 界面预览
+
+![主界面](docs/screenshots/main.png)
+
+| 监控计划（多时段，精确到秒） | 时间段设置（时/分/秒下拉） |
+|---|---|
+| ![监控计划](docs/screenshots/schedule.png) | ![时间段设置](docs/screenshots/schedule-dialog.png) |
+
+![告警弹窗](docs/screenshots/popup.png)
 
 ## 直接运行
 
@@ -182,6 +194,9 @@ pixel-watch/
 ├─ icon.ico           程序图标
 ├─ pixel_watch.py     源码（单文件，零第三方依赖）
 ├─ README.md          本说明
+├─ LICENSE            MIT 许可证
+├─ docs/screenshots/  README 用界面截图
+├─ .github/workflows/ CI（推送后自动跑核心测试）
 └─ tests/
    ├─ test_engine.py      检测逻辑（基准/帧间/阈值/冷却/恢复）
    ├─ test_integration.py 真实 GDI 抓屏 + 窗口变色
@@ -203,3 +218,9 @@ pyinstaller --noconfirm --clean --onefile --windowed --icon icon.ico ^
 ```
 
 打包结果在 `dist\PixelWatch.exe`。
+
+---
+
+## 许可证
+
+[MIT](LICENSE) © 2026 le1078

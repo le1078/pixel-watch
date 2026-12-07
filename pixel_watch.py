@@ -3587,24 +3587,27 @@ class App:
     # ---------------- 监控计划 ----------------
     def _build_tab_schedule(self, f):
         top = ttk.Frame(f)
-        top.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        top.grid(row=0, column=0, sticky="ew", pady=(0, 4))
         self.v_sched_enabled = tk.BooleanVar(value=False)
-        ttk.Checkbutton(top, text="按周计划执行监控",
+        ttk.Checkbutton(top, text="按计划执行监控",
                         variable=self.v_sched_enabled).pack(side="left")
         self.v_sched_auto = tk.BooleanVar(value=True)
-        ttk.Checkbutton(top, text="启动程序后自动按计划运行",
+        ttk.Checkbutton(top, text="启动后自动运行",
                         variable=self.v_sched_auto).pack(side="left", padx=(20, 0))
-        ttk.Button(top, text="统一时间段…", width=12,
+
+        bar = ttk.Frame(f)
+        bar.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        ttk.Button(bar, text="统一时间段", width=10,
                    command=self._uniform_time_dialog).pack(side="right")
-        ttk.Button(top, text="工作日", width=7,
+        ttk.Button(bar, text="工作日", width=7,
                    command=lambda: self._sched_quick(0, 5)).pack(side="right", padx=(0, 6))
-        ttk.Button(top, text="全周", width=6,
+        ttk.Button(bar, text="全周", width=6,
                    command=lambda: self._sched_quick(0, 7)).pack(side="right", padx=4)
-        ttk.Button(top, text="全不选", width=7,
+        ttk.Button(bar, text="全不选", width=7,
                    command=lambda: self._sched_quick(0, 0)).pack(side="right")
 
         grid = ttk.Frame(f)
-        grid.grid(row=1, column=0, sticky="w")
+        grid.grid(row=2, column=0, sticky="w")
         heads = ["星期", "启用", "时间段（点「设置…」用下拉框选择）", "操作"]
         for c, h in enumerate(heads):
             ttk.Label(grid, text=h, foreground="#555").grid(
@@ -3628,10 +3631,12 @@ class App:
                 row=i + 1, column=3, padx=(8, 0), sticky="w")
 
         ttk.Label(f, text="勾选的星期 + 时间段内自动开始监控，其余时间自动暂停（暂停期间不抓屏、不触发动作）。\n"
-                          "点「设置…」用下拉框选时间，不需要手动输入；每天可设多段，开始晚于结束表示跨夜，起止相同视为全天。",
-                  foreground="#777", justify="left").grid(row=2, column=0, sticky="w", pady=(14, 0))
+                          "时、分、秒分别用下拉框选择，不需要手动输入；每天可设多段。\n"
+                          "开始晚于结束表示跨夜，起止相同视为全天。",
+                  foreground="#777", justify="left", wraplength=680).grid(
+            row=3, column=0, columnspan=4, sticky="w", pady=(14, 0))
         self.lbl_sched_state = ttk.Label(f, text="", font=("Microsoft YaHei UI", 10, "bold"))
-        self.lbl_sched_state.grid(row=3, column=0, sticky="w", pady=(10, 0))
+        self.lbl_sched_state.grid(row=4, column=0, columnspan=4, sticky="w", pady=(10, 0))
 
     def _sched_quick(self, start, end):
         for i, v in enumerate(getattr(self, "v_day_on", [])):
