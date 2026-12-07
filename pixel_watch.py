@@ -8,7 +8,7 @@ Pixel Watch — 屏幕区域像素变化监测 + 自动点击联动工具（Wind
   2. 与「基准画面」或「上一帧」对比，超过阈值即触发；
   3. 触发动作可任意组合：超大纯色闪烁弹窗 / 提示音 / 自动点击指定坐标；
   4. 规则可多条并存，各自独立配置动作，互不干扰；
-  5. 全局热键：F9 开始/暂停监控，F12 紧急停止（暂停 + 关闭弹窗 + 5 秒内禁止点击）。
+  5. 全局热键：F9 开始/暂停监控，F12 紧急停止（暂停 + 关闭弹窗 + 停止提示音 + 中止点击 + 5 秒内禁止点击）。
 
 依赖：仅 Python 标准库（tkinter / ctypes / winsound）。
 运行：pythonw pixel_watch.py         （或双击 启动.bat）
@@ -536,8 +536,8 @@ def list_top_windows():
     return res
 
 
-def send_click(x, y, button="left", double=False, times=1):
-    """向屏幕物理坐标 (x, y) 发送鼠标点击；使用 SendInput 而非 mouse_event。"""
+def send_click(x, y, button="left", double=False, times=1, stop_event=None):
+    """向屏幕物理坐标 (x, y) 发送鼠标点击；可用 stop_event 中途取消。"""
     vx, vy, vw, vh = virtual_rect()
     if vw <= 1 or vh <= 1:
         return False
@@ -559,19 +559,37 @@ def send_click(x, y, button="left", double=False, times=1):
         inp.mi = MOUSEINPUT(ax, ay, 0, base | flags, 0, 0)
         user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
 
+    def aborted():
+        return stop_event is not None and stop_event.is_set()
+
+    def nap(sec):
+        if stop_event is not None:
+            return not stop_event.wait(sec)
+        time.sleep(sec)
+        return True
+
+    if aborted():
+        return False
     send(0)  # 先移动
-    time.sleep(0.02)
+    if not nap(0.02) or aborted():
+        return False
     for i in range(max(1, int(times))):
+        if aborted():
+            return False
         send(down)
-        time.sleep(0.015)
+        if not nap(0.015) or aborted():
+            return False
         send(up)
         if double:
-            time.sleep(0.035)
+            if not nap(0.035) or aborted():
+                return False
             send(down)
-            time.sleep(0.015)
+            if not nap(0.015) or aborted():
+                return False
             send(up)
         if i + 1 < max(1, int(times)):
-            time.sleep(0.06)
+            if not nap(0.06) or aborted():
+                return False
     return True
 
 
@@ -700,6 +718,9 @@ SOUND_OPTS = [("alarm", "警报音（滴滴滴）"), ("ding", "提示音（叮�
 
 POPUP_AREA_OPTS = [("screen", "全屏"), ("region", "跟随监测区域"), ("custom", "自定义区域")]
 CAPTURE_OPTS = [("screen", "屏幕区域"), ("window", "指定窗口")]
+HOUR_CHOICES = ["%02d" % h for h in range(24)]
+MINUTE_CHOICES = ["%02d" % m for m in range(60)]
+SECOND_CHOICES = ["%02d" % s for s in range(60)]
 
 
 def new_rule(name="新规则"):
@@ -781,29 +802,42 @@ def default_config():
     }
 
 
-def parse_hhmm(s):
-    """解析 "HH:MM"（也接受 9:00 / 900），失败返回 None。"""
+def parse_hms(s):
+    """解析时间：H:M:S / HH:MM:SS / HH:MM（秒=0）/ 纯数字，失败返回 None。"""
     try:
         t = str(s).strip().replace("：", ":")
         if not t:
             return None
         if ":" in t:
-            h, m = t.split(":", 1)
-            h, m = int(h), int(m)
+            parts = t.split(":")
+            if len(parts) == 2:
+                h, m, sec = int(parts[0]), int(parts[1]), 0
+            elif len(parts) == 3:
+                h, m, sec = int(parts[0]), int(parts[1]), int(parts[2])
+            else:
+                return None
         else:
             if not t.isdigit():
                 return None
             if len(t) <= 2:
-                h, m = int(t), 0
-            elif len(t) == 3:
-                h, m = int(t[:1]), int(t[1:])
+                h, m, sec = int(t), 0, 0
+            elif len(t) <= 4:
+                h, m, sec = int(t[:-2]), int(t[-2:]), 0
+            elif len(t) <= 6:
+                h, m, sec = int(t[:-4]), int(t[-4:-2]), int(t[-2:])
             else:
-                h, m = int(t[:2]), int(t[2:4])
-        if 0 <= h <= 23 and 0 <= m <= 59:
-            return (h, m)
+                return None
+        if 0 <= h <= 23 and 0 <= m <= 59 and 0 <= sec <= 59:
+            return (h, m, sec)
     except Exception:
         pass
     return None
+
+
+def parse_hhmm(s):
+    """兼容旧接口：只返回 (时, 分)。"""
+    r = parse_hms(s)
+    return (r[0], r[1]) if r else None
 
 
 def _split_range_text(s):
@@ -829,11 +863,11 @@ def normalize_range(r):
         a, b = parts
     else:
         return None
-    st = parse_hhmm(a)
-    en = parse_hhmm(b)
+    st = parse_hms(a)
+    en = parse_hms(b)
     if not st or not en:
         return None
-    return ["%02d:%02d" % st, "%02d:%02d" % en]
+    return ["%02d:%02d:%02d" % st, "%02d:%02d:%02d" % en]
 
 
 def parse_ranges_text(text):
@@ -854,7 +888,12 @@ def parse_ranges_text(text):
 
 
 def format_ranges(ranges):
-    return ", ".join("%s-%s" % (r[0], r[1]) for r in (ranges or []))
+    out = []
+    for r in ranges or []:
+        nr = normalize_range(r)
+        if nr:
+            out.append("%s-%s" % (nr[0], nr[1]))
+    return ", ".join(out)
 
 
 def normalize_schedule(s):
@@ -898,22 +937,23 @@ def schedule_ranges(s):
             nr = normalize_range(rg)
             if not nr:
                 continue
-            st = parse_hhmm(nr[0])
-            en = parse_hhmm(nr[1])
+            st = parse_hms(nr[0])
+            en = parse_hms(nr[1])
             if st and en:
-                rs.append((st[0] * 60 + st[1], en[0] * 60 + en[1]))
+                rs.append((st[0] * 3600 + st[1] * 60 + st[2],
+                           en[0] * 3600 + en[1] * 60 + en[2]))
         out.append((bool(d.get("on")), rs))
     return out
 
 
 def allowed_in_ranges(ranges, dt):
-    """多段计划；跨夜段归属开始那天：周一的 22:00-06:00 = 周一晚到周二早。"""
+    """多段计划（秒级）；跨夜段归属开始那天：周一 22:00-06:00 = 周一晚到周二早。"""
     if not ranges:
         return False
     idx = dt.tm_wday
     if not (0 <= idx < len(ranges)):
         return False
-    cur = dt.tm_hour * 60 + dt.tm_min
+    cur = dt.tm_hour * 3600 + dt.tm_min * 60 + dt.tm_sec
     on, rs = ranges[idx]
     if on:
         for sm, em in rs:
@@ -1710,9 +1750,11 @@ class PopupManager:
 # F. 声音
 # ----------------------------------------------------------------------------
 
-def play_sound(cfg):
+def play_sound(cfg, stop_event=None):
     if winsound is None:
         return
+    def stopped():
+        return stop_event is not None and stop_event.is_set()
     kind = cfg.get("kind", "alarm")
     rep = max(1, min(20, int(cfg.get("repeat", 1))))
     try:
@@ -1733,9 +1775,17 @@ def play_sound(cfg):
             winsound.MessageBeep(winsound.MB_ICONHAND)
             return
         for _ in range(rep):
+            if stopped():
+                return
             winsound.Beep(1320, 110)
+            if stopped():
+                return
             winsound.Beep(880, 110)
+            if stopped():
+                return
             winsound.Beep(1320, 160)
+            if stopped():
+                return
             time.sleep(0.05)
     except Exception:
         try:
@@ -1794,7 +1844,8 @@ class ClickSequence(threading.Thread):
                         app.post_log("点击序列中止：已达每分钟点击上限。", "err")
                         reason = "限流"
                         return
-                    send_click(x, y, st["button"], bool(st["double"]), int(st["times"]))
+                    send_click(x, y, st["button"], bool(st["double"]),
+                               int(st["times"]), self._stop)
                     done_steps += 1
                     done_clicks += int(st["times"])
                     last = (li == loop - 1 and si == len(steps) - 1)
@@ -2210,6 +2261,7 @@ class App:
         self._apply_job = None
         self._save_job = None
         self._sound_busy = threading.Lock()
+        self._sound_stop = threading.Event()
         self._blocked_until = 0.0
         self._click_times = []
         self._click_lock = threading.Lock()
@@ -2695,6 +2747,7 @@ class App:
         ttk.Separator(r, orient="vertical").pack(side="left", fill="y", padx=10)
         ttk.Button(r, text="拾取坐标并添加…", command=self._pick_point_add).pack(side="left")
         ttk.Button(r, text="试跑整段序列", command=self._test_sequence).pack(side="left", padx=(6, 0))
+        ttk.Button(r, text="停止点击", width=8, command=self._stop_clicks).pack(side="left", padx=(6, 0))
         ttk.Label(g3, text="按顺序执行每个步骤；「次数」是本步点击几下，「后等待」是这一步做完后隔多久做下一步；"
                            "「整体循环」会把整段序列重复多次。每 60 秒最多 30 次点击，超限自动中止。",
                   foreground="#777", wraplength=640, justify="left").pack(anchor="w", pady=(8, 0))
@@ -2809,7 +2862,13 @@ class App:
         self._apply_job = self.root.after(350, self._apply_form)
 
     def _apply_form(self):
+        jid = self._apply_job
         self._apply_job = None
+        if jid:
+            try:
+                self.root.after_cancel(jid)
+            except Exception:
+                pass
         if self._loading or self._closing or self.current is None:
             return
         if not (0 <= self.current < len(self.rules)):
@@ -2909,7 +2968,13 @@ class App:
         self._save_job = self.root.after(600, self._save_config)
 
     def _save_config(self):
+        jid = self._save_job
         self._save_job = None
+        if jid:
+            try:
+                self.root.after_cancel(jid)
+            except Exception:
+                pass
         self.cfg["rules"] = self.rules
         try:
             save_config(self.cfg_path, self.cfg)
@@ -3056,6 +3121,9 @@ class App:
     def _toggle_monitor(self):
         if self._want_running:
             self._stop_monitor()
+        elif self._click_seq is not None and self._click_seq.is_alive():
+            self._stop_click_sequence()
+            self._log("已停止正在执行的点击序列（当前未在监控）。", "warn")
         else:
             self._start_monitor()
 
@@ -3073,15 +3141,18 @@ class App:
 
     def _stop_monitor(self, silent=False):
         self._want_running = False
+        self._stop_click_sequence()
+        self._stop_sound()
         self._reconcile()
 
     def _emergency_stop(self):
         self._blocked_until = time.time() + 5.0
         self._stop_click_sequence()
+        self._stop_sound()
         self._want_running = False
         self._reconcile()
         self.popups.close_all()
-        self._log("■ 紧急停止：监控已暂停、弹窗已关闭、5 秒内禁止点击。", "warn")
+        self._log("■ 紧急停止：监控已暂停、弹窗已关闭、提示音已停止、5 秒内禁止点击。", "warn")
 
     @staticmethod
     def _now():
@@ -3119,6 +3190,7 @@ class App:
             self._log("▶ 开始监控（以当前画面为基准，只报告之后发生的变化）。", "ok")
         elif not active and was:
             self._stop_click_sequence()
+            self._stop_sound()
             self.engine.set_paused(True, refresh_baseline=False)
             why = self._blockers_text()
             if why:
@@ -3179,13 +3251,22 @@ class App:
         base = time.mktime(bt)
         prev = allowed_at(bt)
         txt = ""
-        for i in range(1, 7 * 1440 + 1):
-            tt = time.localtime(base + i * 60)
-            cur = allowed_at(tt)
+        for k in range(1, 7 * 1440 + 1):
+            t = base + k * 60
+            cur = allowed_at(time.localtime(t))
             if cur and not prev:
-                days = i // 1440
-                prefix = "今天" if days == 0 else ("明天" if days == 1 else DAY_NAMES[tt.tm_wday])
-                txt = "%s %02d:%02d" % (prefix, tt.tm_hour, tt.tm_min)
+                found = None
+                for sec in range(1, 61):
+                    cand = time.localtime(t - 60 + sec)
+                    if allowed_at(cand):
+                        found = cand
+                        break
+                if found is None:
+                    found = time.localtime(t)
+                days = int((time.mktime(found) - base) // 86400)
+                prefix = "今天" if days <= 0 else ("明天" if days == 1 else DAY_NAMES[found.tm_wday])
+                txt = "%s %02d:%02d:%02d" % (prefix, found.tm_hour, found.tm_min,
+                                             found.tm_sec)
                 break
             prev = cur
         self._next_cache, self._next_cache_ts = txt, now
@@ -3279,12 +3360,24 @@ class App:
     def _play_sound(self, cfg):
         if not self._sound_busy.acquire(blocking=False):
             return
+        self._sound_stop.clear()
         def worker():
             try:
-                play_sound(cfg)
+                play_sound(cfg, self._sound_stop)
             finally:
                 self._sound_busy.release()
         threading.Thread(target=worker, daemon=True).start()
+
+    def _stop_sound(self):
+        try:
+            self._sound_stop.set()
+        except Exception:
+            pass
+        try:
+            if winsound:
+                winsound.PlaySound(None, getattr(winsound, "SND_PURGE", 0))
+        except Exception:
+            pass
 
     # ---------------- 点击序列（线程执行） ----------------
     def _start_click_sequence(self, rule):
@@ -3315,6 +3408,14 @@ class App:
         seq = getattr(self, "_click_seq", None)
         if seq is not None and seq.is_alive():
             seq.stop()
+            self._log("正在停止点击序列…", "warn")
+
+    def _stop_clicks(self):
+        seq = getattr(self, "_click_seq", None)
+        if seq is None or not seq.is_alive():
+            self._log("当前没有正在执行的点击序列。")
+            return
+        self._stop_click_sequence()
 
     def _finish_pending_modal(self, rule_id):
         pending = self._pending_modal.pop(rule_id, None)
@@ -3327,6 +3428,8 @@ class App:
         if token and token == self._active_click_token:
             self._active_click_token = None
             self._active_click_points = []
+        # 断开 App <-> 序列线程的循环引用，避免 Tk 对象被工作线程回收
+        self._click_seq = None
         self._finish_pending_modal(ev.get("rule_id"))
 
     def click_panic(self):
@@ -3491,8 +3594,10 @@ class App:
         self.v_sched_auto = tk.BooleanVar(value=True)
         ttk.Checkbutton(top, text="启动程序后自动按计划运行",
                         variable=self.v_sched_auto).pack(side="left", padx=(20, 0))
+        ttk.Button(top, text="统一时间段…", width=12,
+                   command=self._uniform_time_dialog).pack(side="right")
         ttk.Button(top, text="工作日", width=7,
-                   command=lambda: self._sched_quick(0, 5)).pack(side="right")
+                   command=lambda: self._sched_quick(0, 5)).pack(side="right", padx=(0, 6))
         ttk.Button(top, text="全周", width=6,
                    command=lambda: self._sched_quick(0, 7)).pack(side="right", padx=4)
         ttk.Button(top, text="全不选", width=7,
@@ -3500,7 +3605,7 @@ class App:
 
         grid = ttk.Frame(f)
         grid.grid(row=1, column=0, sticky="w")
-        heads = ["星期", "启用", "时间段（可多段，用逗号分隔，如 09:00-12:00, 14:00-18:00）"]
+        heads = ["星期", "启用", "时间段（点「设置…」用下拉框选择）", "操作"]
         for c, h in enumerate(heads):
             ttk.Label(grid, text=h, foreground="#555").grid(
                 row=0, column=c, padx=(0, 14), pady=(0, 4), sticky="w")
@@ -3509,15 +3614,21 @@ class App:
         self.v_day_ranges = []
         for i, name in enumerate(DAY_NAMES):
             on = tk.BooleanVar(value=i < 5)
-            rg = tk.StringVar(value="09:00-18:00")
+            rg = tk.StringVar(value="09:00:00-18:00:00")
             self.v_day_on.append(on)
             self.v_day_ranges.append(rg)
             ttk.Label(grid, text=name, width=5).grid(row=i + 1, column=0, sticky="w", pady=2)
             ttk.Checkbutton(grid, variable=on).grid(row=i + 1, column=1, sticky="w")
-            ttk.Entry(grid, textvariable=rg, width=40).grid(row=i + 1, column=2, sticky="w")
+            lab = ttk.Label(grid, textvariable=rg, width=32, anchor="w",
+                            relief="groove", padding=(5, 2))
+            lab.grid(row=i + 1, column=2, sticky="w")
+            lab.bind("<Double-1>", lambda e, d=i: self._edit_day_ranges(d))
+            ttk.Button(grid, text="设置…", width=7,
+                       command=lambda d=i: self._edit_day_ranges(d)).grid(
+                row=i + 1, column=3, padx=(8, 0), sticky="w")
 
         ttk.Label(f, text="勾选的星期 + 时间段内自动开始监控，其余时间自动暂停（暂停期间不抓屏、不触发动作）。\n"
-                          "每行可写多段，用逗号分隔；时间格式 HH:MM，可跨夜（如 22:00-06:00）；起止相同视为全天。",
+                          "点「设置…」用下拉框选时间，不需要手动输入；每天可设多段，开始晚于结束表示跨夜，起止相同视为全天。",
                   foreground="#777", justify="left").grid(row=2, column=0, sticky="w", pady=(14, 0))
         self.lbl_sched_state = ttk.Label(f, text="", font=("Microsoft YaHei UI", 10, "bold"))
         self.lbl_sched_state.grid(row=3, column=0, sticky="w", pady=(10, 0))
@@ -3526,8 +3637,158 @@ class App:
         for i, v in enumerate(getattr(self, "v_day_on", [])):
             v.set(start <= i < end)
             if start <= i < end and not self.v_day_ranges[i].get().strip():
-                self.v_day_ranges[i].set("09:00-18:00")
+                self.v_day_ranges[i].set("09:00:00-18:00:00")
         self._on_form_change()
+
+    def _write_day_ranges(self, day, ranges):
+        self._loading = True
+        try:
+            self.v_day_ranges[day].set(format_ranges(ranges))
+        finally:
+            self._loading = False
+        self._on_form_change()
+
+    def _hms_picker(self, parent, h, m, sec):
+        fr = ttk.Frame(parent)
+        hv = tk.StringVar(value="%02d" % h)
+        mv = tk.StringVar(value="%02d" % m)
+        sv = tk.StringVar(value="%02d" % sec)
+        ttk.Combobox(fr, textvariable=hv, values=HOUR_CHOICES, state="readonly",
+                     width=3).pack(side="left")
+        ttk.Label(fr, text=":").pack(side="left")
+        ttk.Combobox(fr, textvariable=mv, values=MINUTE_CHOICES, state="readonly",
+                     width=3).pack(side="left")
+        ttk.Label(fr, text=":").pack(side="left")
+        ttk.Combobox(fr, textvariable=sv, values=SECOND_CHOICES, state="readonly",
+                     width=3).pack(side="left")
+        return fr, (hv, mv, sv)
+
+    def _edit_day_ranges(self, day):
+        cur = parse_ranges_text(self.v_day_ranges[day].get())
+        if not cur:
+            cur = [["09:00:00", "18:00:00"]]
+        top = tk.Toplevel(self.root)
+        top.title("设置%s的监控时间段" % DAY_NAMES[day])
+        top.transient(self.root)
+        top.resizable(False, False)
+        body = ttk.Frame(top, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="时、分、秒分别用下拉框选择；开始晚于结束表示跨夜，起止相同表示全天。",
+                  foreground="#555").pack(anchor="w", pady=(0, 10))
+        rows_box = ttk.Frame(body)
+        rows_box.pack(fill="x")
+        rows = []
+
+        def add_row(start="09:00:00", end="18:00:00"):
+            st = parse_hms(start) or (9, 0, 0)
+            en = parse_hms(end) or (18, 0, 0)
+            fr = ttk.Frame(rows_box)
+            fr.pack(fill="x", pady=3)
+            sfr, svars = self._hms_picker(fr, *st)
+            sfr.pack(side="left")
+            ttk.Label(fr, text="至").pack(side="left", padx=8)
+            efr, evars = self._hms_picker(fr, *en)
+            efr.pack(side="left")
+            item = {"frame": fr, "start": svars, "end": evars}
+
+            def remove():
+                try:
+                    rows.remove(item)
+                except ValueError:
+                    pass
+                fr.destroy()
+
+            ttk.Button(fr, text="删除", width=6, command=remove).pack(side="left", padx=(10, 0))
+            rows.append(item)
+
+        for r in cur[:8]:
+            add_row(r[0], r[1])
+        if not rows:
+            add_row()
+
+        bar = ttk.Frame(body)
+        bar.pack(fill="x", pady=(10, 0))
+        ttk.Button(bar, text="＋ 添加时段", command=lambda: add_row()).pack(side="left")
+
+        def clear_all():
+            for r in list(rows):
+                r["frame"].destroy()
+            rows.clear()
+
+        ttk.Button(bar, text="清空", width=6, command=clear_all).pack(side="left", padx=(8, 0))
+
+        def ok():
+            vals = []
+            for r in rows:
+                a = ":".join(v.get() for v in r["start"])
+                b = ":".join(v.get() for v in r["end"])
+                if parse_hms(a) and parse_hms(b):
+                    vals.append([a, b])
+            vals.sort(key=lambda x: x[0])
+            self._write_day_ranges(day, vals[:8])
+            top.destroy()
+
+        foot = ttk.Frame(body)
+        foot.pack(fill="x", pady=(12, 0))
+        ttk.Button(foot, text="取消", command=top.destroy).pack(side="right")
+        ttk.Button(foot, text="确定", command=ok).pack(side="right", padx=(0, 6))
+        top.update_idletasks()
+        try:
+            top.wait_visibility()
+        except Exception:
+            pass
+        try:
+            top.grab_set()
+        except Exception:
+            pass
+        self.root.wait_window(top)
+
+    def _uniform_time_dialog(self):
+        top = tk.Toplevel(self.root)
+        top.title("统一设置时间段")
+        top.transient(self.root)
+        top.resizable(False, False)
+        body = ttk.Frame(top, padding=14)
+        body.pack()
+        ttk.Label(body, text="把这个时间段应用到所有已勾选的星期。",
+                  foreground="#555").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
+        p1, svars = self._hms_picker(body, 9, 0, 0)
+        p1.grid(row=1, column=0)
+        ttk.Label(body, text="至").grid(row=1, column=1, padx=8)
+        p2, evars = self._hms_picker(body, 18, 0, 0)
+        p2.grid(row=1, column=2)
+
+        def ok():
+            a = ":".join(v.get() for v in svars)
+            b = ":".join(v.get() for v in evars)
+            targets = [i for i in range(7) if self.v_day_on[i].get()]
+            if not targets:
+                messagebox.showinfo("提示", "请先勾选要应用的星期。", parent=top)
+                return
+            self._loading = True
+            try:
+                for i in targets:
+                    self.v_day_ranges[i].set(format_ranges([[a, b]]))
+            finally:
+                self._loading = False
+            top.destroy()
+            self._on_form_change()
+            self._log("已把 %s 至 %s 应用到 %d 天。" % (a, b, len(targets)))
+
+        foot = ttk.Frame(body)
+        foot.grid(row=2, column=0, columnspan=3, sticky="e", pady=(12, 0))
+        ttk.Button(foot, text="取消", command=top.destroy).pack(side="right")
+        ttk.Button(foot, text="应用", command=ok).pack(side="right", padx=(0, 6))
+        top.update_idletasks()
+        try:
+            top.wait_visibility()
+        except Exception:
+            pass
+        try:
+            top.grab_set()
+        except Exception:
+            pass
+        self.root.wait_window(top)
 
     # ---------------- 抓取方式 / 窗口 ----------------
     def _set_rect_vars(self, x, y, w, h):
@@ -4067,7 +4328,9 @@ class App:
             "· 冷却时间用来防止连续触发；「持续告警重复」可让异常一直存在时定时再提醒。\n"
             "· 多步点击：「＋ 添加步骤」逐个添加，「拾取坐标并添加」最快；\n"
             "  每步可设点击次数和「后等待」；「整体循环」把整段序列重复多次。\n"
-            "· F9 开始/暂停，F12 紧急停止（暂停 + 关弹窗 + 5 秒禁点）。\n"
+            "· 「触发后延迟」只影响点击开始时间；弹窗/声音会立即出现。\n"
+            "· 停止点击 / 暂停监控 / F12 都能中止点击序列并停止提示音。\n"
+            "· F9 开始/暂停，F12 紧急停止（暂停 + 关弹窗 + 停声音 + 停点击 + 5 秒禁点）。\n"
             "· 点窗口 X 会缩到托盘继续监控；要彻底退出请右键托盘图标 → 退出。\n"
             "· 配置自动保存在同目录 config.json。"
         ), parent=self.root)
@@ -4130,6 +4393,7 @@ class App:
         self._after_jobs.clear()
         try:
             self._stop_click_sequence()
+            self._stop_sound()
             if self.hotkeys:
                 self.hotkeys.stop()
             self.engine.stop()

@@ -87,7 +87,7 @@ def test_click():
     calls = []
     orig = pw.send_click
 
-    def fake(x, y, button="left", double=False, times=1):
+    def fake(x, y, button="left", double=False, times=1, stop_event=None):
         calls.append((x, y, button, double, times))
         return True
 
@@ -247,7 +247,7 @@ def test_full_linkage():
     calls = []
     orig_send = pw.send_click
 
-    def fake_send(x, y, button="left", double=False, times=1):
+    def fake_send(x, y, button="left", double=False, times=1, stop_event=None):
         calls.append((x, y))
         return True
 
@@ -316,7 +316,7 @@ def test_click_sequence():
     restored = []
     orig_sc, orig_get, orig_set = pw.send_click, pw.get_cursor_pos, pw.user32.SetCursorPos
 
-    def fake_send(x, y, button="left", double=False, times=1):
+    def fake_send(x, y, button="left", double=False, times=1, stop_event=None):
         calls.append((x, y, times, time.time()))
         return True
 
@@ -357,8 +357,8 @@ def test_click_sequence():
     print("G. 多步点击序列（顺序/次数/循环/间隔/复位）      OK")
 
 
-def _st(y, mo, d, h, mi, wday):
-    return time.struct_time((y, mo, d, h, mi, 0, wday, 0, 0))
+def _st(y, mo, d, h, mi, wday, sec=0):
+    return time.struct_time((y, mo, d, h, mi, sec, wday, 0, 0))
 
 
 def _sched(enabled, days):
@@ -411,11 +411,24 @@ def test_schedule_units():
     assert pw.schedule_allows(night2, _st(2026, 12, 8, 5, 30, 1)) is False
     assert pw.schedule_allows(night2, _st(2026, 12, 7, 6, 0, 0)) is False
 
+    # 秒级精度：01:11:11 至 02:22:22
+    sec_days = [{"on": True, "ranges": [["01:11:11", "02:22:22"]]}]
+    sec_days += [{"on": False, "ranges": []} for _ in range(6)]
+    secs = _sched(True, sec_days)
+    assert pw.schedule_allows(secs, _st(2026, 12, 7, 1, 11, 0, 10)) is False
+    assert pw.schedule_allows(secs, _st(2026, 12, 7, 1, 11, 0, 11)) is True
+    assert pw.schedule_allows(secs, _st(2026, 12, 7, 2, 22, 0, 21)) is True
+    assert pw.schedule_allows(secs, _st(2026, 12, 7, 2, 22, 0, 22)) is False
+    assert pw.parse_hms("1:11:11") == (1, 11, 11)
+    assert pw.parse_hhmm("9:00") == (9, 0)
+    assert pw.normalize_range("1:11:11-2:22:22") == ["01:11:11", "02:22:22"]
+    assert pw.format_ranges([["01:11:11", "02:22:22"]]) == "01:11:11-02:22:22"
+
     # 文本解析/格式化
     assert pw.parse_ranges_text("9:00~12:00；14:00至18:00") == [
-        ["09:00", "12:00"], ["14:00", "18:00"]]
-    assert pw.parse_ranges_text("坏文本, 10:00-11:00") == [["10:00", "11:00"]]
-    assert pw.format_ranges([["09:00", "12:00"], ["14:00", "18:00"]]) == "09:00-12:00, 14:00-18:00"
+        ["09:00:00", "12:00:00"], ["14:00:00", "18:00:00"]]
+    assert pw.parse_ranges_text("坏文本, 10:00-11:00") == [["10:00:00", "11:00:00"]]
+    assert pw.format_ranges([["09:00", "12:00"], ["14:00", "18:00"]]) ==         "09:00:00-12:00:00, 14:00:00-18:00:00"
 
     # 周日也设跨夜 -> 周一凌晨属于周日窗口
     days = _week("22:00", "06:00")
@@ -432,6 +445,41 @@ def test_schedule_units():
     assert pw.parse_hhmm("25:99") is None
     assert pw.parse_hhmm("abc") is None
     print("P. 监控计划时间判定（边界/跨夜/全天/星期）      OK")
+
+
+def test_schedule_editor():
+    """计划时间用下拉选项编辑：数据有效、保存/重载一致。"""
+    assert len(pw.HOUR_CHOICES) == 24
+    assert len(pw.MINUTE_CHOICES) == 60
+    assert len(pw.SECOND_CHOICES) == 60
+    assert pw.HOUR_CHOICES[0] == "00" and pw.HOUR_CHOICES[-1] == "23"
+
+    tmp = tempfile.mkdtemp()
+    cfg_path = Path(tmp) / "config.json"
+    pw.save_config(cfg_path, pw.default_config())
+    root = tk.Tk()
+    app = pw.App(root, cfg_path)
+    try:
+        # 弹窗能正常构建/关闭（时/分/秒三个下拉框）
+        root.after(300, lambda: [w.destroy() for w in root.winfo_children()
+                                 if isinstance(w, tk.Toplevel)])
+        app._edit_day_ranges(0)
+        app._write_day_ranges(0, [["08:15", "12:00"], ["13:30", "17:45"]])
+        root.update()
+        time.sleep(0.5)
+        root.update()
+        assert app.v_day_ranges[0].get() == "08:15:00-12:00:00, 13:30:00-17:45:00"
+        app._apply_form()
+        assert app.cfg["schedule"]["days"][0]["ranges"] == [
+            ["08:15:00", "12:00:00"], ["13:30:00", "17:45:00"]]
+        app._save_config()
+        cfg2 = pw.load_config(app.cfg_path)
+        assert cfg2["schedule"]["days"][0]["ranges"] == [
+            ["08:15:00", "12:00:00"], ["13:30:00", "17:45:00"]]
+    finally:
+        app.on_close()
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("AA. 计划时间段下拉编辑/保存                  OK")
 
 
 def test_schedule_runtime():
@@ -881,6 +929,120 @@ def test_window_capture_ui():
     print("Y. 抓取方式切换时坐标自动换算                   OK")
 
 
+def test_stop_actions():
+    """试跑可随时停止；暂停监控/F9/紧急停止都会停掉点击与声音。"""
+    tmp = tempfile.mkdtemp()
+    cfg_path = Path(tmp) / "config.json"
+    pw.save_config(cfg_path, pw.default_config())
+    root = tk.Tk()
+    app = pw.App(root, cfg_path)
+    app._max_cpm = 100000  # 本测试专注停止逻辑，放开限流
+
+    rule = pw.new_rule("停止测试")
+    rule["actions"]["popup"]["enabled"] = False
+    rule["actions"]["sound"]["enabled"] = False
+    c = rule["actions"]["click"]
+    c.update(enabled=True, delay_ms=0, silent=False, loop=999)
+    c["steps"] = [{"x": 100, "y": 100, "button": "left", "double": False,
+                   "times": 1, "wait_ms": 20}]
+
+    calls = []
+    orig = pw.send_click
+
+    def fake_send(*a, **k):
+        calls.append(1)
+        time.sleep(0.02)
+        return True
+
+    def wait_calls(n, secs=3):
+        end = time.time() + secs
+        while time.time() < end and len(calls) < n:
+            root.update()
+            time.sleep(0.01)
+
+    def wait_dead(secs=3):
+        end = time.time() + secs
+        while time.time() < end:
+            root.update()
+            seq = app._click_seq
+            if seq is None or not seq.is_alive():
+                return True
+            time.sleep(0.02)
+        return False
+
+    pw.send_click = fake_send
+    try:
+        # 1) 停止点击按钮
+        app._start_click_sequence(rule)
+        wait_calls(5)
+        assert len(calls) >= 5, "序列没有跑起来"
+        app._stop_clicks()
+        time.sleep(0.5)
+        root.update()
+        n1 = len(calls)
+        time.sleep(0.6)
+        root.update()
+        assert len(calls) == n1, "停止后仍在点击"
+        assert wait_dead(), "点击线程没有退出"
+        print("停止点击：序列已中止")
+
+        # 2) 暂停监控（引擎本就暂停）也应停止试跑
+        app._stop_monitor()
+        app._start_click_sequence(rule)
+        wait_calls(n1 + 5)
+        assert len(calls) >= n1 + 5
+        app._stop_monitor()
+        time.sleep(0.5)
+        root.update()
+        n2 = len(calls)
+        time.sleep(0.6)
+        root.update()
+        assert len(calls) == n2, "暂停监控没有停止试跑"
+        assert wait_dead(), "暂停后点击线程没有退出"
+        print("暂停监控：序列已中止")
+
+        # 3) F9（未在监控但序列在跑）先停止序列，不误启动监控
+        assert wait_dead()
+        app._start_click_sequence(rule)
+        wait_calls(n2 + 5)
+        assert app._click_seq and app._click_seq.is_alive(), "序列没有正常运行"
+        was_paused = app.engine.paused
+        app._toggle_monitor()
+        time.sleep(0.4)
+        root.update()
+        n3 = len(calls)
+        time.sleep(0.5)
+        root.update()
+        assert len(calls) == n3, "F9 没有停止试跑"
+        assert app.engine.paused == was_paused and not app._want_running, "F9 不应误启动监控"
+        assert wait_dead(), "F9 后点击线程没有退出"
+        print("F9：序列已中止且未误启动监控")
+
+        # 4) 紧急停止：弹窗/声音/点击全停
+        rule["actions"]["popup"].update(enabled=True, click_through=True,
+                                        duration_ms=60000, blink=0,
+                                        area="custom", rect=[100, 100, 200, 120])
+        app.popups.show(rule, 0.0, 0.0)
+        root.update()
+        assert app.popups._windows
+        app._start_click_sequence(rule)
+        wait_calls(n3 + 3)
+        app._emergency_stop()
+        assert app.engine.paused
+        assert not app.popups._windows, "紧急停止没有关闭弹窗"
+        assert app._sound_stop.is_set(), "紧急停止没有停止声音"
+        assert not app._want_running
+        time.sleep(0.6)
+        root.update()
+        assert app._click_seq is None or not app._click_seq.is_alive(), "紧急停止没有停止点击序列"
+        print("紧急停止：弹窗/声音/点击全部停止")
+    finally:
+        pw.send_click = orig
+        app.on_close()
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("Z. 停止点击 / 暂停 / F9 / 紧急停止                 OK")
+
+
 def test_tray():
     """托盘：关闭窗口缩到后台、隐藏时弹窗仍出现、可从托盘恢复。"""
     tmp = tempfile.mkdtemp()
@@ -1215,22 +1377,30 @@ def test_popup_area_and_click_safety():
 
 
 if __name__ == "__main__":
-    test_popup()
-    test_popup_area_and_click_safety()   # K 项优先，确保真实点击穿透一定被执行
-    test_click()
-    test_click_sequence()
-    test_tray()
-    test_lock_pause()
-    test_schedule_units()
-    test_schedule_runtime()
-    test_schedule_autostart()
-    test_confirm_setting()
-    test_confirm_e2e()
-    test_click_limit()
-    test_display_blocker()
-    test_window_capture()
-    test_window_capture_e2e()
-    test_window_capture_ui()
-    test_preview_and_pickers()
-    test_full_linkage()
+    import gc
+
+    def _run(fn):
+        fn()
+        gc.collect()  # 在主线程回收上个用例遗留的 Tk 对象
+
+    _run(test_popup)
+    _run(test_popup_area_and_click_safety)
+    _run(test_click)
+    _run(test_click_sequence)
+    _run(test_tray)
+    _run(test_lock_pause)
+    _run(test_schedule_editor)
+    _run(test_schedule_units)
+    _run(test_schedule_runtime)
+    _run(test_schedule_autostart)
+    _run(test_confirm_setting)
+    _run(test_confirm_e2e)
+    _run(test_click_limit)
+    _run(test_display_blocker)
+    _run(test_window_capture)
+    _run(test_window_capture_e2e)
+    _run(test_window_capture_ui)
+    _run(test_stop_actions)
+    _run(test_preview_and_pickers)
+    _run(test_full_linkage)
     print("\nUI TESTS PASSED")
