@@ -25,12 +25,14 @@ import math
 import os
 import queue
 import shutil
+import struct
 import sys
 import tempfile
 import threading
 import time
 import traceback
 import uuid
+import zlib
 from ctypes import wintypes
 from pathlib import Path
 
@@ -593,6 +595,103 @@ class WindowGrab:
             self.hdc_screen = None
 
 
+def _png_chunk(tag, payload):
+    return (struct.pack(">I", len(payload)) + tag + payload +
+            struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF))
+
+
+def write_png_bgra(path, w, h, bgra):
+    """把 GDI 抓到的 BGRA 像素写成 PNG（无损，零第三方依赖）。"""
+    if w < 1 or h < 1:
+        raise ValueError("图片尺寸无效")
+    stride = w * 4
+    if len(bgra) < stride * h:
+        raise ValueError("像素数据长度不足")
+    raw = bytearray()
+    mv = memoryview(bgra)
+    for y in range(h):
+        row = mv[y * stride:(y + 1) * stride]
+        rgb = bytearray(w * 3)
+        rgb[0::3] = row[2::4]
+        rgb[1::3] = row[1::4]
+        rgb[2::3] = row[0::4]
+        raw.append(0)          # 每行 filter = None
+        raw += rgb
+    ihdr = struct.pack(">IIBBBBB", int(w), int(h), 8, 2, 0, 0, 0)
+    with open(str(path), "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n")
+        f.write(_png_chunk(b"IHDR", ihdr))
+        f.write(_png_chunk(b"IDAT", zlib.compress(bytes(raw), 6)))
+        f.write(_png_chunk(b"IEND", b""))
+
+
+def safe_filename(name, limit=60):
+    bad = '<>:"/\\|?*\r\n\t'
+    out = "".join("_" if (c in bad or ord(c) < 32) else c for c in str(name or ""))
+    out = out.strip(" .")
+    return (out or "rule")[:limit]
+
+
+def screenshot_dir(cfg):
+    """截图保存目录：空 = 程序目录/screenshots；支持环境变量、~ 和日期格式。"""
+    raw = str((cfg or {}).get("dir") or "").strip().strip('"')
+    if raw:
+        p = os.path.expandvars(os.path.expanduser(raw))
+        if "%" in p:
+            try:
+                p = time.strftime(p)
+            except Exception:
+                pass
+    else:
+        p = str(app_dir() / "screenshots")
+    return Path(p)
+
+
+def grab_rule_frame(rule):
+    """立即抓取规则当前画面，返回 (BGRA bytes, w, h)。抓屏幕或指定窗口。"""
+    x, y, w, h = [int(v) for v in rule.get("rect") or [0, 0, 0, 0]]
+    if w < 1 or h < 1:
+        raise ValueError("监测区域尺寸无效")
+    if rule.get("capture") == "window":
+        hwnd = int((rule.get("window") or {}).get("hwnd") or 0)
+        g = WindowGrab()
+        try:
+            data = g.grab(hwnd, x, y, w, h)
+        finally:
+            g.close()
+        if len(data) != w * h * 4:
+            raise OSError("窗口截图尺寸不符")
+        return data, w, h
+    g = ScreenGrab()
+    try:
+        data = g.grab(x, y, w, h)
+    finally:
+        g.close()
+    if len(data) != w * h * 4:
+        raise OSError("屏幕截图尺寸不符")
+    return data, w, h
+
+
+def save_rule_screenshot(rule, cfg, frame=None, ts=None):
+    """保存规则区域截图，返回文件路径；frame 可传入已抓好的画面避免弹窗遮挡。"""
+    if frame is None:
+        frame = grab_rule_frame(rule)
+    data, w, h = frame
+    folder = screenshot_dir(cfg)
+    folder.mkdir(parents=True, exist_ok=True)
+    now = time.time() if ts is None else float(ts)
+    stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(now))
+    stamp += "_%03d" % int((now % 1.0) * 1000)
+    base = "%s_%s" % (stamp, safe_filename(rule.get("name", "")))
+    path = folder / (base + ".png")
+    n = 2
+    while path.exists():
+        path = folder / ("%s_%d.png" % (base, n))
+        n += 1
+    write_png_bgra(path, w, h, data)
+    return path
+
+
 def client_origin(hwnd):
     """窗口客户区左上角的屏幕坐标。"""
     if not hwnd or not user32.IsWindow(hwnd):
@@ -884,6 +983,7 @@ def new_rule(name="新规则"):
             },
             "keys": {"enabled": False, "delay_ms": 300, "combo": ""},
             "notify": {"enabled": False},
+            "shot": {"enabled": False, "dir": ""},
         },
     }
 
@@ -1233,6 +1333,14 @@ def normalize_notify(n):
     return {"enabled": bool(n.get("enabled", False))}
 
 
+def normalize_shot(s):
+    """触发截图配置：enabled + 保存目录（空 = 程序目录\\screenshots）。"""
+    if not isinstance(s, dict):
+        s = {}
+    return {"enabled": bool(s.get("enabled", False)),
+            "dir": str(s.get("dir") or "").strip()[:500]}
+
+
 def normalize_keys(k):
     """键盘动作配置：可以是一串组合键步骤，每步可设后等待。"""
     if not isinstance(k, dict):
@@ -1454,7 +1562,7 @@ def _merge_rule(d, template=None):
     out.update({k: v for k, v in d.items() if k in t})
     out["actions"] = out["actions"] or {}
     acts = {}
-    for key in ("popup", "sound", "click", "keys", "notify"):
+    for key in ("popup", "sound", "click", "keys", "notify", "shot"):
         base = dict(t["actions"][key])
         base.update((d.get("actions") or {}).get(key) or {})
         acts[key] = base
@@ -1467,6 +1575,7 @@ def _merge_rule(d, template=None):
     acts["popup"] = normalize_popup(acts["popup"])
     acts["keys"] = normalize_keys(acts["keys"])
     acts["notify"] = normalize_notify(acts["notify"])
+    acts["shot"] = normalize_shot(acts["shot"])
     if not isinstance(out.get("rect"), (list, tuple)) or len(out["rect"]) != 4:
         out["rect"] = list(t["rect"])
     out["rect"] = [int(v) for v in out["rect"]]
@@ -3393,6 +3502,26 @@ class App:
                   foreground="#777", wraplength=680, justify="left").pack(
             anchor="w", pady=(8, 0))
 
+        g5 = ttk.LabelFrame(f, text=" 触发截图（保留现场） ", padding=10)
+        g5.grid(row=4, column=0, sticky="ew", pady=(10, 0))
+        r = ttk.Frame(g5)
+        r.pack(fill="x")
+        self.v_shot = tk.BooleanVar(value=False)
+        ttk.Checkbutton(r, text="触发告警时自动截图监测区域",
+                        variable=self.v_shot).pack(side="left")
+        ttk.Label(r, text="保存到").pack(side="left", padx=(16, 4))
+        self.v_shot_dir = tk.StringVar()
+        ttk.Entry(r, textvariable=self.v_shot_dir).pack(
+            side="left", fill="x", expand=True, padx=(0, 6))
+        ttk.Button(r, text="浏览…", width=7,
+                   command=self._pick_shot_dir).pack(side="left")
+        ttk.Button(r, text="打开文件夹", width=10,
+                   command=self._open_shot_dir).pack(side="left", padx=(6, 0))
+        ttk.Label(g5, text="留空则保存到程序目录\\screenshots。文件名：年月日_时分秒_毫秒_规则名.png；"
+                           "抓取方式为「指定窗口」时保存窗口内区域。目录支持环境变量、~ 和日期格式（如 D:\\shots\\%Y-%m-%d）。"
+                           "截图在弹窗出现前完成，保留的是真实变化现场。",
+                  foreground="#777", wraplength=680, justify="left").pack(anchor="w", pady=(8, 0))
+
     # ---------------- 规则与表单 ----------------
     def _load_form(self):
         self._loading = True
@@ -3459,6 +3588,9 @@ class App:
                 self.keys_tree.selection_set("0")
                 self._load_keditor(steps[0])
             self.v_notify.set(bool((a.get("notify") or {}).get("enabled", False)))
+            sh = normalize_shot(a.get("shot"))
+            self.v_shot.set(bool(sh["enabled"]))
+            self.v_shot_dir.set(sh.get("dir") or "")
 
             sc = normalize_schedule(self.cfg.get("schedule"))
             self.v_sched_enabled.set(sc["enabled"])
@@ -3484,6 +3616,7 @@ class App:
                  "v_snd", "v_snd_kind", "v_snd_rep",
                  "v_click", "v_cdelay", "v_cloop", "v_silent", "v_crel", "v_cname",
                  "v_keys", "v_kdelay", "v_kcombo", "v_kwait", "v_notify",
+                 "v_shot", "v_shot_dir",
                  "v_sched_enabled", "v_sched_auto"]
         vars_ = [getattr(self, n) for n in names if hasattr(self, n)]
         for arr in ("v_day_on", "v_day_ranges"):
@@ -3601,6 +3734,10 @@ class App:
             if not isinstance(n, dict):
                 n = r["actions"]["notify"] = normalize_notify({})
             n["enabled"] = bool(self.v_notify.get())
+            r["actions"]["shot"] = normalize_shot({
+                "enabled": bool(self.v_shot.get()),
+                "dir": self.v_shot_dir.get().strip(),
+            })
         except Exception as e:
             self._log("输入解析失败：%s" % e, "err")
             return
@@ -4021,6 +4158,8 @@ class App:
             acts.append("按键%d步" % len(a["keys"]["steps"]))
         if (a.get("notify") or {}).get("enabled"):
             acts.append("通知")
+        if (a.get("shot") or {}).get("enabled"):
+            acts.append("截图")
         self._log("⚠ 触发「%s」 色差=%.1f 变化=%.1f%% → %s" % (
             rule["name"], value, ratio * 100.0, " / ".join(acts) or "无动作"), "warn")
         self._run_actions(rule, value, ratio, test=False)
@@ -4091,11 +4230,27 @@ class App:
             acts.append("按键%d步" % len(keys["steps"]))
         if (a.get("notify") or {}).get("enabled"):
             acts.append("通知")
+        shot = normalize_shot(a.get("shot") or {})
+        if shot.get("enabled"):
+            acts.append("截图")
         self._record_trigger(rule, value, ratio, acts, test=test)
         if getattr(self, "v_dry", None) is not None and self.v_dry.get():
             self._log("🧪 演练「%s」：本应执行 %s（已跳过真实动作）。" % (
                 rule.get("name", ""), " / ".join(acts) or "无动作"), "ok")
             return
+
+        # 截图必须在弹窗/点击改变画面之前完成，保留真实变化现场
+        if shot.get("enabled"):
+            try:
+                frame = grab_rule_frame(rule)
+                ts = time.time()
+                threading.Thread(
+                    target=self._save_shot_worker,
+                    args=(rule.get("name", ""), dict(shot), frame, ts),
+                    daemon=True).start()
+            except Exception as e:
+                self._log("📷 触发截图失败：%s" % e, "warn")
+
         merged = self._merged_names(rule) if pop["enabled"] else None
 
         if has_keys:
@@ -4129,6 +4284,13 @@ class App:
                             value, ratio * 100.0, time.strftime("%H:%M:%S")))
                 except Exception:
                     pass
+
+    def _save_shot_worker(self, name, shot_cfg, frame, ts):
+        try:
+            path = save_rule_screenshot({"name": name}, shot_cfg, frame=frame, ts=ts)
+            self.post_log("📷 已保存触发截图：%s" % path, "ok")
+        except Exception as e:
+            self.post_log("📷 保存触发截图失败：%s" % e, "err")
 
     def _play_sound(self, cfg):
         if not self._sound_busy.acquire(blocking=False):
@@ -5816,6 +5978,25 @@ class App:
             self.v_pop_color.set(hexv)
             self.sw_color.configure(bg=hexv)
 
+    def _pick_shot_dir(self):
+        cur = screenshot_dir({"dir": self.v_shot_dir.get().strip()})
+        init = str(cur) if cur.exists() else str(app_dir())
+        p = filedialog.askdirectory(title="选择截图保存文件夹", parent=self.root,
+                                    initialdir=init, mustexist=False)
+        if not p:
+            return
+        self.v_shot_dir.set(os.path.normpath(p))
+        self.v_shot.set(True)
+        self._log("触发截图将保存到：%s" % os.path.normpath(p))
+
+    def _open_shot_dir(self):
+        folder = screenshot_dir({"dir": self.v_shot_dir.get().strip()})
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(folder))
+        except Exception as e:
+            self._log("打开截图文件夹失败：%s" % e, "err")
+
     def _pick_wav(self):
         p = filedialog.askopenfilename(
             title="选择 WAV 文件", parent=self.root,
@@ -5923,6 +6104,7 @@ class App:
             "· F9 开始/暂停，F12 紧急停止（暂停 + 关弹窗 + 停声音 + 停点击 + 5 秒禁点）。\n"
             "· 点窗口 X 会缩到托盘继续监控；要彻底退出请右键托盘图标 → 退出。\n"
             "· 「触发动作」里还能发键盘组合键（如 ctrl+s）、弹 Windows 通知。\n"
+            "· 「触发截图」可以在每次告警时把监测区域保存成 PNG，目录可自定义（留空=程序目录\\screenshots）。\n"
             "· 工具栏「演练模式」只检测和记录，不弹窗/不发声/不点击/不发键。\n"
             "· 「监控计划」页可给当前规则单独设计划；支持日期例外（节假日暂停或强制监控）。\n"
             "· 「触发历史」页保留最近 200 次触发，可清空；可合并多条规则的弹窗。\n"

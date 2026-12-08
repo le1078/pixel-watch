@@ -918,6 +918,8 @@ def test_window_capture_ui():
         assert (int(app.v_x.get()), int(app.v_y.get())) == (30, 40), (
             app.v_x.get(), app.v_y.get())
         assert r["capture"] == "window"
+        shot_data, sw, sh = pw.grab_rule_frame(r)
+        assert len(shot_data) == sw * sh * 4, (len(shot_data), sw, sh)
 
         app.v_capture.set(pw._combo_label(pw.CAPTURE_OPTS, "screen"))
         app._on_capture_change()
@@ -1219,6 +1221,62 @@ def test_click_plans_and_key_steps():
         print("Z7. 多点击方案 + 键盘多步骤                    OK")
     finally:
         pw.send_click, pw.send_keys = orig_send, orig_keys
+        app.on_close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_trigger_screenshot():
+    """触发告警时截图到自定义目录；演练模式不截图。"""
+    tmp = tempfile.mkdtemp()
+    shots = Path(tmp) / "shots"
+    cfg_path = Path(tmp) / "config.json"
+    pw.save_config(cfg_path, pw.default_config())
+    root = tk.Tk()
+    app = pw.App(root, cfg_path)
+    try:
+        r = app.rules[app.current]
+        r["actions"]["popup"]["enabled"] = False
+        r["actions"]["sound"]["enabled"] = False
+        r["actions"]["click"]["enabled"] = False
+        r["actions"]["keys"] = {"enabled": False}
+        r["actions"]["shot"] = {"enabled": True, "dir": str(shots)}
+        r["rect"] = [100, 100, 160, 100]
+        app.v_dry.set(False)
+
+        app._run_actions(r, 1.0, 0.01)
+        deadline = time.time() + 4
+        files = []
+        while time.time() < deadline:
+            files = list(shots.glob("*.png")) if shots.exists() else []
+            if files:
+                break
+            root.update()
+            time.sleep(0.03)
+        assert files, "触发后没有生成截图"
+        data = files[0].read_bytes()
+        assert data[:8] == b"\x89PNG\r\n\x1a\n", data[:8]
+        assert len(data) > 100
+        assert "告警区域" in files[0].name or r["name"] in files[0].name, files[0].name
+
+        # 演练模式不应产生新文件
+        before = set(shots.glob("*.png"))
+        app.v_dry.set(True)
+        app._run_actions(r, 1.0, 0.01)
+        deadline = time.time() + 1.0
+        while time.time() < deadline:
+            root.update()
+            time.sleep(0.03)
+        assert set(shots.glob("*.png")) == before
+        app.v_dry.set(False)
+
+        # 界面表单能保存开关与路径
+        app.v_shot.set(True)
+        app.v_shot_dir.set(str(shots))
+        app._apply_form()
+        assert r["actions"]["shot"]["enabled"] is True
+        assert r["actions"]["shot"]["dir"] == str(shots)
+        print("Z8. 触发截图（自定义目录/演练跳过）            OK")
+    finally:
         app.on_close()
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1699,6 +1757,7 @@ if __name__ == "__main__":
     _run(test_dry_and_keys)
     _run(test_rule_schedule_ui)
     _run(test_click_plans_and_key_steps)
+    _run(test_trigger_screenshot)
     _run(test_stop_actions)
     _run(test_preview_and_pickers)
     _run(test_full_linkage)

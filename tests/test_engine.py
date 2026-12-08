@@ -4,6 +4,7 @@ import ctypes
 import json
 import queue
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -474,6 +475,45 @@ def main():
     finally:
         pw.send_keys = orig_keys
     print("22. multi-step keyboard sequence             OK")
+
+    # 23. PNG 截图编码 + 保存路径/文件名
+    import struct
+    import tempfile
+    import zlib
+    td = Path(tempfile.mkdtemp())
+    png = td / "t.png"
+    px = bytes([0, 0, 255, 255,   0, 255, 0, 255,
+                255, 0, 0, 255,   255, 255, 255, 255])  # 红 绿 / 蓝 白（BGRA）
+    pw.write_png_bgra(png, 2, 2, px)
+    raw = png.read_bytes()
+    assert raw[:8] == b"\x89PNG\r\n\x1a\n"
+    pos, idat = 8, b""
+    while pos < len(raw):
+        ln = struct.unpack(">I", raw[pos:pos + 4])[0]
+        tag = raw[pos + 4:pos + 8]
+        payload = raw[pos + 8:pos + 8 + ln]
+        if tag == b"IDAT":
+            idat += payload
+        pos += 12 + ln
+    expect = (b"\x00" + bytes([255, 0, 0, 0, 255, 0]) +
+              b"\x00" + bytes([0, 0, 255, 255, 255, 255]))
+    assert zlib.decompress(idat) == expect, zlib.decompress(idat)
+
+    orig_grab = pw.grab_rule_frame
+    pw.grab_rule_frame = lambda rule: (px, 2, 2)
+    try:
+        cfg = {"enabled": True, "dir": str(td)}
+        p1 = pw.save_rule_screenshot({"name": 'a/b:c*?规则'}, cfg,
+                                     ts=1700000000.0)
+        p2 = pw.save_rule_screenshot({"name": 'a/b:c*?规则'}, cfg,
+                                     ts=1700000000.0)
+        assert p1.exists() and p2.exists() and p1 != p2, (p1, p2)
+        assert p1.parent == td
+        assert ":" not in p1.name and "/" not in p1.name, p1.name
+        assert p1.suffix == ".png"
+    finally:
+        pw.grab_rule_frame = orig_grab
+    print("23. PNG screenshot encode & save             OK")
 
     eng.stop()
     print("\nENGINE TESTS PASSED")
