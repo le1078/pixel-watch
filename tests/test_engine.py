@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """检测引擎逻辑测试：用假抓屏器精确控制画面变化。"""
+import json
 import queue
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -246,6 +248,157 @@ def main():
     assert warns, "损坏时应有警告"
     assert any(x.name.startswith("config.json.corrupt-") for x in d.iterdir()), "没有保留损坏副本"
     print("14. config backup & corrupt recovery          OK")
+
+    # 15. 暂停时完全不采样；按需单次采样
+    eng2 = pw.Engine(events)
+    calls = []
+    eng2._sample = lambda rid, rule, st, now: calls.append(rid)
+    rp = pw.new_rule("暂停")
+    rp["interval_ms"] = 100
+    eng2.sync([rp])
+    eng2.set_paused(True)
+    eng2.start()
+    time.sleep(0.6)
+    assert calls == [], calls
+    eng2.request_sample(rp["id"])
+    time.sleep(0.6)
+    assert len(calls) == 1, calls
+    eng2.set_paused(False)
+    time.sleep(0.6)
+    assert len(calls) > 1, calls
+    eng2.stop()
+    print("15. paused = no capture; one-shot works      OK")
+
+    # 16. 静态帧快速跳过 compute_diff
+    eng3 = pw.Engine(events)
+    eng3._grabber = FakeGrabber()
+    r3 = pw.new_rule("静态")
+    r3["rect"] = [0, 0, 10, 10]
+    r3["compare"] = "baseline"
+    r3["interval_ms"] = 100
+    eng3.sync([r3])
+    st3 = eng3._states[r3["id"]]
+    eng3._paused = False
+    diff_calls = []
+    orig_diff = pw.compute_diff
+    pw.compute_diff = lambda *a, **k: diff_calls.append(1) or (0.0, 0.0, (0, 0, 0))
+    try:
+        eng3._sample(r3["id"], eng3._rules[r3["id"]], st3, 100.0)
+        eng3._sample(r3["id"], eng3._rules[r3["id"]], st3, 101.0)
+        assert not diff_calls, "相同画面不应调用 compute_diff"
+        eng3._grabber.color = (200, 20, 30)
+        eng3._sample(r3["id"], eng3._rules[r3["id"]], st3, 102.0)
+        assert len(diff_calls) == 1
+    finally:
+        pw.compute_diff = orig_diff
+    print("16. identical frame skips compute_diff       OK")
+
+    # 17. 窗口相对点击：步骤坐标 + 客户区原点
+    class StubApp:
+        def __init__(self):
+            self.logs, self.events2 = [], []
+
+        def post_log(self, msg, kind="info"):
+            self.logs.append((kind, msg))
+
+        def click_panic(self):
+            return False
+
+        def take_click_token(self):
+            return True
+
+        def post_event(self, ev):
+            self.events2.append(ev)
+
+    stub = StubApp()
+    cfg = {"enabled": True, "silent": False, "relative": True, "loop": 1,
+           "steps": [{"x": 10, "y": 20, "button": "left", "double": False,
+                      "times": 1, "wait_ms": 0}]}
+    orig_origin, orig_send = pw.client_origin, pw.send_click
+    sent = []
+
+    def fake_origin(hwnd):
+        return (1000, 500) if int(hwnd or 0) == 777 else None
+
+    def fake_send(x, y, button, double, times, stop):
+        sent.append((x, y, button, bool(double), int(times)))
+
+    pw.client_origin, pw.send_click = fake_origin, fake_send
+    try:
+        pw.ClickSequence(stub, "r1", cfg, relative=True, hwnd=777).run()
+        assert sent == [(1010, 520, "left", False, 1)], sent
+        pw.ClickSequence(stub, "r1", cfg, relative=True, hwnd=888).run()
+        assert sent == [(1010, 520, "left", False, 1)], sent
+        assert any(ev.get("reason") == "目标窗口不存在" for ev in stub.events2), stub.events2
+        sent.clear()
+        cfg_abs = json.loads(json.dumps(cfg))
+        cfg_abs["relative"] = False
+        pw.ClickSequence(StubApp(), "r2", cfg_abs, relative=False, hwnd=777).run()
+        assert sent == [(10, 20, "left", False, 1)], sent
+    finally:
+        pw.client_origin, pw.send_click = orig_origin, orig_send
+    print("17. window-relative clicks resolve origin    OK")
+
+    # 18. 组合键解析
+    assert pw.parse_key_combo("ctrl+shift+s") == [0x11, 0x10, ord("S")]
+    assert pw.parse_key_combo("Enter") == [0x0D]
+    assert pw.parse_key_combo("alt+f4") == [0x12, 0x73]
+    assert pw.parse_key_combo("  ") == []
+    try:
+        pw.parse_key_combo("ctrl+不存在的键")
+        raise AssertionError("无效按键应抛异常")
+    except ValueError:
+        pass
+    try:
+        pw.parse_key_combo("ctrl++s")
+        raise AssertionError("空按键应抛异常")
+    except ValueError:
+        pass
+    print("18. key combo parsing                        OK")
+
+    # 19. 日期例外 + 每规则独立计划
+    lt = time.localtime()
+    today = "%04d-%02d-%02d" % (lt.tm_year, lt.tm_mon, lt.tm_mday)
+    wd = lt.tm_wday
+    days = [{"on": i == wd, "ranges": [["00:00:00", "00:00:00"]]} for i in range(7)]
+    g = pw.normalize_schedule({"enabled": True, "days": days})
+    assert pw.schedule_allows(g, lt) is True
+    g_off = pw.normalize_schedule({"enabled": True, "days": days,
+                                   "exceptions": [{"date": today, "mode": "off"}]})
+    assert pw.schedule_allows(g_off, lt) is False
+    g_on = pw.normalize_schedule({"enabled": False, "days": days,
+                                  "exceptions": [{"date": today, "mode": "on"}]})
+    assert pw.schedule_allows(g_on, lt) is True
+
+    own_off = pw.normalize_schedule({"enabled": True, "days": days,
+                                     "exceptions": [{"date": today, "mode": "off"}]})
+    r_own = {"schedule": own_off}
+    assert pw.rule_schedule_allows(r_own, g, lt) is False
+    assert pw.rule_schedule_allows({"schedule": None}, g, lt) is True
+
+    eng4 = pw.Engine(events)
+    eng4._grabber = FakeGrabber()
+    sampled = []
+    eng4._sample = lambda rid, rule, st, now: sampled.append(rid)
+    ra = pw.new_rule("跟随全局")
+    ra["schedule"] = None
+    rb = pw.new_rule("独立计划")
+    rb["schedule"] = own_off
+    eng4.set_schedule(g)
+    eng4.sync([ra, rb])
+    eng4._paused = False
+    eng4.start()
+    time.sleep(0.8)
+    assert ra["id"] in sampled, sampled
+    assert rb["id"] not in sampled, "独立计划外的规则不应采样"
+    # 把例外改成“当天强制监控” -> 该规则恢复采样
+    rb["schedule"]["exceptions"][0]["mode"] = "on"
+    eng4.sync([ra, rb])
+    sampled.clear()
+    time.sleep(0.8)
+    assert rb["id"] in sampled, sampled
+    eng4.stop()
+    print("19. per-rule schedule + date exceptions      OK")
 
     eng.stop()
     print("\nENGINE TESTS PASSED")

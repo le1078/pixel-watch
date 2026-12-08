@@ -929,6 +929,210 @@ def test_window_capture_ui():
     print("Y. 抓取方式切换时坐标自动换算                   OK")
 
 
+def test_window_rebind():
+    """窗口句柄失效后按 标题+类名 自动重绑。"""
+    tmp = tempfile.mkdtemp()
+    cfg_path = Path(tmp) / "config.json"
+    pw.save_config(cfg_path, pw.default_config())
+    root = tk.Tk()
+    app = pw.App(root, cfg_path)
+    win = tk.Toplevel(root)
+    win.geometry("320x240+360+260")
+    root.update()
+    time.sleep(0.2)
+    root.update()
+    hwnd = pw.user32.GetAncestor(int(win.winfo_id()), 2)
+    real_title = "重绑目标窗口"
+    buf = ctypes.create_unicode_buffer(256)
+    pw.user32.GetClassNameW(hwnd, buf, 256)
+    cls = buf.value
+    orig_list = pw.list_top_windows
+    try:
+        r = app.rules[app.current]
+        r["capture"] = "window"
+        r["rect"] = [0, 0, 80, 60]
+        r["window"] = {"hwnd": 0x7FFFFFF0, "title": real_title, "class": cls,
+                       "auto_rebind": True}
+        pw.list_top_windows = lambda: [(int(hwnd), real_title, cls)]
+        app._rebind_ts = 0.0
+        app._try_rebind_windows()
+        assert int(r["window"]["hwnd"]) == int(hwnd), r["window"]
+        assert any("自动重绑" in line for line in
+                   app.log_text.get("1.0", "end").splitlines()), "没有重绑日志"
+        print("Z1. 窗口失效 -> 唯一匹配自动重绑                OK")
+
+        # 关闭自动重绑后不再改动
+        r["window"] = {"hwnd": 0x7FFFFFF0, "title": real_title, "class": cls,
+                       "auto_rebind": False}
+        app._rebind_ts = 0.0
+        app._try_rebind_windows()
+        assert int(r["window"]["hwnd"]) == 0x7FFFFFF0
+        print("Z2. 关闭自动重绑后保持不变                      OK")
+
+        # 多个同标题同类的窗口 -> 不猜
+        r["window"] = {"hwnd": 0x7FFFFFF0, "title": real_title, "class": cls,
+                       "auto_rebind": True}
+        pw.list_top_windows = lambda: [
+            (int(hwnd), real_title, cls),
+            (int(hwnd) + 1, real_title, cls),
+        ]
+        app._rebind_ts = 0.0
+        app._try_rebind_windows()
+        assert int(r["window"]["hwnd"]) == 0x7FFFFFF0
+        print("Z3. 多个候选窗口时不乱绑                        OK")
+    finally:
+        pw.list_top_windows = orig_list
+        app.on_close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_history_and_merge():
+    """触发历史记录/清空，多规则触发时合并弹窗。"""
+    tmp = tempfile.mkdtemp()
+    cfg_path = Path(tmp) / "config.json"
+    pw.save_config(cfg_path, pw.default_config())
+    root = tk.Tk()
+    app = pw.App(root, cfg_path)
+    r1 = app.rules[app.current]
+    r2 = pw.new_rule("第二条规则")
+    app.rules.append(r2)
+    for r in (r1, r2):
+        r["actions"]["popup"]["enabled"] = True
+        r["actions"]["popup"]["duration_ms"] = 4000
+        r["actions"]["sound"]["enabled"] = False
+        r["actions"]["click"]["enabled"] = False
+    app.engine.sync(app.rules)
+    try:
+        app.v_merge.set(True)
+        app.v_merge_win.set("10")
+        app._on_merge_setting()
+        app._run_actions(r1, 12.3, 0.045)
+        root.update()
+        assert len(app.popups._windows) == 1, len(app.popups._windows)
+        app._run_actions(r2, 8.0, 0.012)
+        root.update()
+        assert len(app.popups._windows) == 1, "合并后应只剩一个弹窗"
+        win = list(app.popups._windows)[0]
+        texts = []
+
+        def walk(w):
+            for c in w.winfo_children():
+                try:
+                    texts.append(str(c.cget("text")))
+                except Exception:
+                    pass
+                walk(c)
+
+        walk(win)
+        joined = " ".join(texts)
+        assert "2 条规则变化" in joined, joined
+        assert len(app.history) == 2, app.history
+        assert app.history[0]["name"] == "第二条规则"
+        assert len(app.hist_tree.get_children()) == 2
+        app.popups.close_all()
+        app._clear_history()
+        assert not app.history and not app.hist_tree.get_children()
+        assert app.cfg.get("history") == []
+        print("Z4. 触发历史 + 弹窗合并                        OK")
+    finally:
+        app.popups.close_all()
+        app.on_close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_dry_and_keys():
+    """演练模式跳过真实动作；键盘动作走 send_keys。"""
+    tmp = tempfile.mkdtemp()
+    cfg_path = Path(tmp) / "config.json"
+    pw.save_config(cfg_path, pw.default_config())
+    root = tk.Tk()
+    app = pw.App(root, cfg_path)
+    sent = []
+    orig_send_keys = pw.send_keys
+    orig_autostart = pw.autostart_set
+    pw.send_keys = lambda combo, stop_event=None: sent.append(combo) or True
+    pw.autostart_set = lambda enabled: True
+    try:
+        r = app.rules[app.current]
+        r["actions"]["popup"]["enabled"] = False
+        r["actions"]["sound"]["enabled"] = False
+        r["actions"]["click"]["enabled"] = False
+        r["actions"]["keys"] = {"enabled": True, "delay_ms": 0, "combo": "ctrl+s"}
+        app.v_dry.set(False)
+
+        app._run_actions(r, 1.0, 0.01)
+        for _ in range(20):
+            root.update()
+            if sent:
+                break
+            time.sleep(0.02)
+        assert sent == ["ctrl+s"], sent
+        assert len(app.history) == 1 and not app.history[0]["dry"]
+
+        sent.clear()
+        app.v_dry.set(True)
+        app._run_actions(r, 1.0, 0.01)
+        for _ in range(20):
+            root.update()
+            time.sleep(0.01)
+        assert sent == [], "演练模式不应真实发送按键"
+        assert app.history[0]["dry"] is True
+
+        app.v_dry.set(False)
+        app.v_autostart.set(True)
+        app._on_autostart()
+        assert app.v_autostart.get()
+
+        if getattr(app, "tray_ok", False):
+            puffs = []
+            app.tray.show_balloon = lambda t, m: puffs.append((t, m))
+            r["actions"]["notify"] = {"enabled": True}
+            app._run_actions(r, 3.0, 0.03)
+            assert puffs and "Pixel Watch" in puffs[0][0], puffs
+            r["actions"]["notify"] = {"enabled": False}
+        print("Z5. 演练模式 + 键盘动作 + 开机自启 + 通知      OK")
+    finally:
+        pw.send_keys = orig_send_keys
+        pw.autostart_set = orig_autostart
+        app.on_close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_rule_schedule_ui():
+    """每规则独立计划：开关、摘要、编辑对话框可构建。"""
+    tmp = tempfile.mkdtemp()
+    cfg_path = Path(tmp) / "config.json"
+    pw.save_config(cfg_path, pw.default_config())
+    root = tk.Tk()
+    app = pw.App(root, cfg_path)
+    try:
+        r = app.rules[app.current]
+        app.v_rule_sched.set(True)
+        app._on_rule_sched_toggle()
+        assert isinstance(r.get("schedule"), dict) and r["schedule"]["enabled"]
+        assert "周一" in app.lbl_rule_sched.cget("text"), app.lbl_rule_sched.cget("text")
+
+        lt = time.localtime()
+        today = "%04d-%02d-%02d" % (lt.tm_year, lt.tm_mon, lt.tm_mday)
+        r["schedule"]["exceptions"] = [{"date": today, "mode": "off", "note": ""}]
+        assert pw.rule_schedule_allows(r, app.cfg["schedule"], lt) is False
+
+        # 对话框能构建/关闭
+        root.after(300, lambda: [w.destroy() for w in root.winfo_children()
+                                 if isinstance(w, tk.Toplevel)])
+        app._edit_rule_schedule()
+        root.update()
+
+        app.v_rule_sched.set(False)
+        app._on_rule_sched_toggle()
+        assert r["schedule"] is None
+        assert "跟随全局" in app.lbl_rule_sched.cget("text")
+        print("Z6. 每规则独立计划界面                          OK")
+    finally:
+        app.on_close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_stop_actions():
     """试跑可随时停止；暂停监控/F9/紧急停止都会停掉点击与声音。"""
     tmp = tempfile.mkdtemp()
@@ -1400,6 +1604,10 @@ if __name__ == "__main__":
     _run(test_window_capture)
     _run(test_window_capture_e2e)
     _run(test_window_capture_ui)
+    _run(test_window_rebind)
+    _run(test_history_and_merge)
+    _run(test_dry_and_keys)
+    _run(test_rule_schedule_ui)
     _run(test_stop_actions)
     _run(test_preview_and_pickers)
     _run(test_full_linkage)

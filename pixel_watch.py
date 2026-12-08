@@ -46,6 +46,48 @@ except Exception:  # 非 Windows 时仅为可选
 
 APP_TITLE = "Pixel Watch · 像素监测联动点击"
 CONFIG_NAME = "config.json"
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_NAME = "PixelWatch"
+
+
+def autostart_command():
+    """写入注册表 Run 键的命令行：打包后是 exe，源码运行用 pythonw。"""
+    if getattr(sys, "frozen", False):
+        return '"%s" --minimized' % Path(sys.executable).resolve()
+    exe = Path(sys.executable).resolve()
+    pyw = exe.with_name("pythonw.exe")
+    interp = pyw if pyw.exists() else exe
+    return '"%s" "%s" --minimized' % (interp, Path(__file__).resolve())
+
+
+def autostart_status():
+    """返回 (是否已启用, 当前命令)。读不到按未启用处理。"""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_READ) as k:
+            val, _ = winreg.QueryValueEx(k, AUTOSTART_NAME)
+            return True, str(val)
+    except Exception:
+        return False, ""
+
+
+def autostart_set(enabled):
+    """写入/删除当前用户的 Run 键。返回是否成功。"""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                            winreg.KEY_SET_VALUE) as k:
+            if enabled:
+                winreg.SetValueEx(k, AUTOSTART_NAME, 0, winreg.REG_SZ,
+                                  autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, AUTOSTART_NAME)
+                except FileNotFoundError:
+                    pass
+        return True
+    except Exception:
+        return False
 
 
 def app_dir():
@@ -149,6 +191,80 @@ _VK = {
     "F7": 0x76, "F8": 0x77, "F9": 0x78, "F10": 0x79, "F11": 0x7A, "F12": 0x7B,
 }
 
+# 键盘动作支持的特殊键（字母/数字直接用 VK 码）
+KEY_NAMES = {
+    "ctrl": 0x11, "control": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B,
+    "enter": 0x0D, "return": 0x0D, "tab": 0x09, "esc": 0x1B, "escape": 0x1B,
+    "space": 0x20, "backspace": 0x08, "delete": 0x2E, "del": 0x2E,
+    "insert": 0x2D, "home": 0x24, "end": 0x23,
+    "pageup": 0x21, "pgup": 0x21, "pagedown": 0x22, "pgdn": 0x22,
+    "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
+    "capslock": 0x14, "numlock": 0x90, "scrolllock": 0x91,
+    "pause": 0x13, "printscreen": 0x2C, "apps": 0x5D,
+}
+KEY_MODIFIERS = {0x11, 0x10, 0x12, 0x5B}
+# 需要带 KEYEVENTF_EXTENDEDKEY 的键
+KEY_EXTENDED = {0x2D, 0x2E, 0x24, 0x23, 0x21, 0x22, 0x26, 0x28, 0x25, 0x27,
+                0x5B, 0x5D, 0x2C, 0x90}
+
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+INPUT_KEYBOARD = 1
+
+
+def parse_key_combo(text):
+    """把 "ctrl+shift+s" 解析成 VK 列表；无法识别时抛 ValueError。"""
+    raw = str(text or "").strip().replace("＋", "+").replace(" ", "")
+    if not raw:
+        return []
+    vks = []
+    for part in raw.split("+"):
+        if not part:
+            raise ValueError("组合键里有空的按键")
+        low = part.lower()
+        if len(part) == 1 and part.isalnum():
+            vk = ord(part.upper())
+        elif low in KEY_NAMES:
+            vk = KEY_NAMES[low]
+        elif part.upper() in _VK:
+            vk = _VK[part.upper()]
+        else:
+            raise ValueError("无法识别的按键：%s" % part)
+        if vk not in vks:
+            vks.append(vk)
+    # 修饰键先按下（顺序不影响语义）
+    return [v for v in vks if v in KEY_MODIFIERS] + [v for v in vks if v not in KEY_MODIFIERS]
+
+
+def send_keys(combo, stop_event=None):
+    """按组合键发送一次真实的键盘事件（按下后按相反顺序释放）。"""
+    vks = parse_key_combo(combo)
+    if not vks:
+        return False
+
+    def stopped():
+        return stop_event is not None and stop_event.is_set()
+
+    def one(vk, up):
+        inp = INPUT()
+        inp.type = INPUT_KEYBOARD
+        flags = KEYEVENTF_KEYUP if up else 0
+        if vk in KEY_EXTENDED:
+            flags |= KEYEVENTF_EXTENDEDKEY
+        inp.ki = KEYBDINPUT(wintypes.WORD(vk), wintypes.WORD(0),
+                            wintypes.DWORD(flags), wintypes.DWORD(0), 0)
+        user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+
+    for vk in vks:
+        if stopped():
+            return False
+        one(vk, False)
+        time.sleep(0.01)
+    for vk in reversed(vks):
+        one(vk, True)
+        time.sleep(0.01)
+    return True
+
 
 class BITMAPINFOHEADER(ctypes.Structure):
     _fields_ = [
@@ -173,8 +289,20 @@ class MOUSEINPUT(ctypes.Structure):
     ]
 
 
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT)]
+
+
 class INPUT(ctypes.Structure):
-    _fields_ = [("type", wintypes.DWORD), ("mi", MOUSEINPUT)]
+    _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
 
 
 class POINT(ctypes.Structure):
@@ -730,8 +858,9 @@ def new_rule(name="新规则"):
         "enabled": True,
         "rect": [120, 120, 220, 120],
         "capture": "screen",
-        "window": {"hwnd": 0, "title": "", "class": ""},
+        "window": {"hwnd": 0, "title": "", "class": "", "auto_rebind": True},
         "interval_ms": 500,
+        "schedule": None,
         "compare": "baseline",
         "metric": "mean",
         "threshold": 8.0,
@@ -749,9 +878,12 @@ def new_rule(name="新规则"):
             "sound": {"enabled": True, "kind": "alarm", "wav": "", "repeat": 2},
             "click": {
                 "enabled": False, "delay_ms": 300, "loop": 1, "silent": True,
+                "relative": False,
                 "steps": [{"x": 0, "y": 0, "button": "left", "double": False,
                            "times": 1, "wait_ms": 200}],
             },
+            "keys": {"enabled": False, "delay_ms": 300, "combo": ""},
+            "notify": {"enabled": False},
         },
     }
 
@@ -764,7 +896,67 @@ def default_schedule():
         "enabled": False,
         "auto_start": True,
         "days": [{"on": i < 5, "ranges": [["09:00", "18:00"]]} for i in range(7)],
+        "exceptions": [],
     }
+
+
+def normalize_date(text):
+    """校验 YYYY-MM-DD，返回 (year, month, day) 或 None。"""
+    try:
+        t = time.strptime(str(text or "").strip(), "%Y-%m-%d")
+        if t.tm_year < 2000 or t.tm_year > 2100:
+            return None
+        return (t.tm_year, t.tm_mon, t.tm_mday)
+    except Exception:
+        return None
+
+
+def normalize_schedule(s):
+    d = default_schedule()
+    out = {"enabled": False, "auto_start": True, "days": [], "exceptions": []}
+    if not isinstance(s, dict):
+        return d
+    out["enabled"] = bool(s.get("enabled", False))
+    out["auto_start"] = bool(s.get("auto_start", True))
+    days = s.get("days")
+    for i in range(7):
+        base = d["days"][i]
+        item = days[i] if isinstance(days, list) and i < len(days) and isinstance(days[i], dict) else {}
+        ranges = []
+        raw = item.get("ranges")
+        if isinstance(raw, list):
+            for r in raw:
+                nr = normalize_range(r)
+                if nr:
+                    ranges.append(nr)
+        elif "start" in item or "end" in item:
+            nr = normalize_range([item.get("start"), item.get("end")])
+            if nr:
+                ranges.append(nr)
+        else:
+            ranges = [list(r) for r in base["ranges"]]
+        out["days"].append({"on": bool(item.get("on", base["on"])), "ranges": ranges})
+    exc = []
+    for e in s.get("exceptions") or []:
+        if not isinstance(e, dict):
+            continue
+        nd = normalize_date(e.get("date"))
+        mode = str(e.get("mode") or "off").lower()
+        if nd and mode in ("off", "on"):
+            exc.append({"date": "%04d-%02d-%02d" % nd,
+                        "mode": mode, "note": str(e.get("note") or "")[:40]})
+    out["exceptions"] = exc[:100]
+    return out
+
+
+def rule_schedule_of(rule, global_sched):
+    """规则自身的独立计划；未设置时回落到全局计划。"""
+    own = (rule or {}).get("schedule")
+    return own if isinstance(own, dict) else global_sched
+
+
+def rule_schedule_allows(rule, global_sched, now=None):
+    return schedule_allows(rule_schedule_of(rule, global_sched), now)
 
 
 LOG_NAME = "pixel_watch.log"
@@ -793,12 +985,47 @@ def log_to_file(msg):
         pass
 
 
+def normalize_history(raw, limit=200):
+    """触发历史：只保留必要字段，按时间倒序，最多 limit 条。"""
+    out = []
+    for it in raw or []:
+        if not isinstance(it, dict):
+            continue
+        try:
+            ts = float(it.get("ts") or 0)
+        except Exception:
+            continue
+        if ts <= 0:
+            continue
+        try:
+            value = float(it.get("value") or 0.0)
+        except Exception:
+            value = 0.0
+        try:
+            pct = float(it.get("pct") or 0.0)
+        except Exception:
+            pct = 0.0
+        out.append({
+            "ts": ts,
+            "name": str(it.get("name") or "")[:80],
+            "value": round(value, 1),
+            "pct": round(pct, 2),
+            "acts": str(it.get("acts") or "")[:80],
+            "dry": bool(it.get("dry", False)),
+            "test": bool(it.get("test", False)),
+        })
+    out.sort(key=lambda x: -x["ts"])
+    return out[:limit]
+
+
 def default_config():
     return {
         "version": 1,
         "rules": [new_rule("告警区域 1")],
-        "settings": {"start_monitoring": False},
+        "settings": {"start_monitoring": False,
+                     "merge_popups": True, "merge_window_s": 8},
         "schedule": default_schedule(),
+        "history": [],
     }
 
 
@@ -896,34 +1123,6 @@ def format_ranges(ranges):
     return ", ".join(out)
 
 
-def normalize_schedule(s):
-    d = default_schedule()
-    out = {"enabled": False, "auto_start": True, "days": []}
-    if not isinstance(s, dict):
-        return d
-    out["enabled"] = bool(s.get("enabled", False))
-    out["auto_start"] = bool(s.get("auto_start", True))
-    days = s.get("days")
-    for i in range(7):
-        base = d["days"][i]
-        item = days[i] if isinstance(days, list) and i < len(days) and isinstance(days[i], dict) else {}
-        ranges = []
-        raw = item.get("ranges")
-        if isinstance(raw, list):
-            for r in raw:
-                nr = normalize_range(r)
-                if nr:
-                    ranges.append(nr)
-        elif "start" in item or "end" in item:
-            nr = normalize_range([item.get("start"), item.get("end")])
-            if nr:
-                ranges.append(nr)
-        else:
-            ranges = [list(r) for r in base["ranges"]]
-        out["days"].append({"on": bool(item.get("on", base["on"])), "ranges": ranges})
-    return out
-
-
 def schedule_ranges(s):
     """把计划转成 [(on, [(start_min, end_min), ...])] * 7。"""
     out = []
@@ -974,10 +1173,20 @@ def allowed_in_ranges(ranges, dt):
 
 
 def schedule_allows(s, now=None):
-    """当前时间是否允许监控。now 为 time.struct_time，缺省取本地时间。"""
+    """当前时间是否允许监控。now 为 time.struct_time，缺省取本地时间。
+    日期例外优先：off=当天暂停，on=当天强制允许。"""
     if not isinstance(s, dict) or not s.get("enabled"):
         return True
-    return allowed_in_ranges(schedule_ranges(s), now or time.localtime())
+    dt = now or time.localtime()
+    date = "%04d-%02d-%02d" % (dt.tm_year, dt.tm_mon, dt.tm_mday)
+    for e in reversed(s.get("exceptions") or []):
+        if isinstance(e, dict) and e.get("date") == date:
+            mode = str(e.get("mode") or "off").lower()
+            if mode == "off":
+                return False
+            if mode == "on":
+                return True
+    return allowed_in_ranges(schedule_ranges(s), dt)
 
 
 def fmt_duration(sec):
@@ -1017,6 +1226,25 @@ def normalize_step(s, default_wait=200):
     return d
 
 
+def normalize_notify(n):
+    """Windows 通知（托盘气泡）配置。"""
+    if not isinstance(n, dict):
+        n = {}
+    return {"enabled": bool(n.get("enabled", False))}
+
+
+def normalize_keys(k):
+    """键盘动作配置。"""
+    if not isinstance(k, dict):
+        k = {}
+    try:
+        delay = max(0, min(600000, int(k.get("delay_ms", 300))))
+    except Exception:
+        delay = 300
+    return {"enabled": bool(k.get("enabled", False)), "delay_ms": delay,
+            "combo": str(k.get("combo") or "").strip()[:120]}
+
+
 def normalize_click(ck, default_wait=200):
     """规范化点击配置；兼容旧版单点结构（x/y/button/double/times）。"""
     if not isinstance(ck, dict):
@@ -1048,6 +1276,7 @@ def normalize_click(ck, default_wait=200):
     except Exception:
         ck["delay_ms"] = 300
     ck["silent"] = bool(ck.get("silent", True))
+    ck["relative"] = bool(ck.get("relative", False))
     ck["enabled"] = bool(ck.get("enabled", False))
     return ck
 
@@ -1126,7 +1355,7 @@ def _merge_rule(d, template=None):
     out.update({k: v for k, v in d.items() if k in t})
     out["actions"] = out["actions"] or {}
     acts = {}
-    for key in ("popup", "sound", "click"):
+    for key in ("popup", "sound", "click", "keys", "notify"):
         base = dict(t["actions"][key])
         base.update((d.get("actions") or {}).get(key) or {})
         acts[key] = base
@@ -1137,6 +1366,8 @@ def _merge_rule(d, template=None):
         acts["click"].pop("steps", None)
     acts["click"] = normalize_click(acts["click"])
     acts["popup"] = normalize_popup(acts["popup"])
+    acts["keys"] = normalize_keys(acts["keys"])
+    acts["notify"] = normalize_notify(acts["notify"])
     if not isinstance(out.get("rect"), (list, tuple)) or len(out["rect"]) != 4:
         out["rect"] = list(t["rect"])
     out["rect"] = [int(v) for v in out["rect"]]
@@ -1148,7 +1379,10 @@ def _merge_rule(d, template=None):
     except Exception:
         wh = 0
     out["window"] = {"hwnd": wh, "title": str(win.get("title") or ""),
-                     "class": str(win.get("class") or "")}
+                     "class": str(win.get("class") or ""),
+                     "auto_rebind": bool(win.get("auto_rebind", True))}
+    rs = d.get("schedule")
+    out["schedule"] = normalize_schedule(rs) if isinstance(rs, dict) else None
     return out
 
 
@@ -1160,14 +1394,21 @@ def _read_config_file(path):
     rules = [_merge_rule(r) for r in data.get("rules") or [] if isinstance(r, dict)]
     settings = data.get("settings") if isinstance(data.get("settings"), dict) else {}
     settings.setdefault("max_clicks_per_min", 30)
+    settings.setdefault("merge_popups", True)
+    settings.setdefault("merge_window_s", 8)
     try:
         settings["max_clicks_per_min"] = max(1, min(600, int(settings["max_clicks_per_min"])))
     except Exception:
         settings["max_clicks_per_min"] = 30
+    try:
+        settings["merge_window_s"] = max(1, min(120, int(settings["merge_window_s"])))
+    except Exception:
+        settings["merge_window_s"] = 8
     if not rules:
         rules = [new_rule("告警区域 1")]
     return {"version": 1, "rules": rules, "settings": settings,
-            "schedule": normalize_schedule(data.get("schedule"))}
+            "schedule": normalize_schedule(data.get("schedule")),
+            "history": normalize_history(data.get("history"))}
 
 
 def load_config(path, warn=None):
@@ -1240,11 +1481,24 @@ class Engine:
         self._win_grabber = None
         self._preview_rid = None
         self._preview_on = False
+        self._sample_once = set()
+        self._global_schedule = None
+
+    def set_schedule(self, sched):
+        """全局计划（供没有独立计划的规则使用）。"""
+        with self._lock:
+            self._global_schedule = normalize_schedule(sched) if isinstance(sched, dict) else None
 
     def set_preview(self, rid, on):
         """只有当前选中且窗口可见的规则才生成预览缩略图（省 CPU）。"""
         self._preview_rid = rid
         self._preview_on = bool(on)
+
+    def request_sample(self, rid):
+        """暂停状态下请求做一次采样（采集基准 / 刷新预览用）。"""
+        if rid:
+            with self._lock:
+                self._sample_once.add(rid)
 
     # ---- 生命周期 ----
     def start(self):
@@ -1268,6 +1522,11 @@ class Engine:
             self._paused = bool(paused)
             if not self._paused and refresh_baseline:
                 self._pending_baseline = set(self._rules.keys())
+            if self._paused:
+                for st in self._states.values():
+                    st["alerting"] = False
+                    st["pending_since"] = None
+                    st["pending_left"] = 0.0
 
     # ---- 规则 ----
     def sync(self, rules):
@@ -1291,7 +1550,7 @@ class Engine:
                         "armed": True, "last_fire": 0.0, "alerting": False,
                         "pending_since": None, "pending_left": 0.0,
                         "confirm_base": None,
-                        "next_due": 0.0, "thumb_ts": 0.0,
+                        "next_due": 0.0, "thumb_ts": 0.0, "sched_on": True,
                         "value": 0.0, "ratio": 0.0, "rgb": (0, 0, 0),
                         "thumb": None, "thumb_w": 0, "thumb_h": 0,
                         "err": "", "ts": 0.0,
@@ -1359,6 +1618,34 @@ class Engine:
                         continue
                     if now < st["next_due"]:
                         continue
+                    with self._lock:
+                        paused = self._paused
+                        once = rid in self._sample_once
+                        if once:
+                            self._sample_once.discard(rid)
+                    if paused and not once:
+                        # 暂停 = 完全停止识别（不抓屏，避免光标闪烁）
+                        st["next_due"] = now + 0.5
+                        st["alerting"] = False
+                        continue
+                    # 计划门控：规则可用独立计划，未设置则跟随全局计划
+                    sched = (rule.get("schedule")
+                             if isinstance(rule.get("schedule"), dict)
+                             else self._global_schedule)
+                    if (isinstance(sched, dict) and sched.get("enabled")
+                            and not schedule_allows(sched)):
+                        if st.get("sched_on", True):
+                            st["sched_on"] = False
+                            st["alerting"] = False
+                            st["pending_since"] = None
+                            st["pending_left"] = 0.0
+                        st["next_due"] = now + 1.0
+                        continue
+                    if not st.get("sched_on", True):
+                        # 重新进入计划时间段：以当时画面为新基准
+                        st["sched_on"] = True
+                        self._pending_baseline.add(rid)
+                        st["next_due"] = now
                     interval = max(80, int(rule.get("interval_ms", 500))) / 1000.0
                     st["next_due"] = now + interval
                     try:
@@ -1425,8 +1712,14 @@ class Engine:
             if st["prev"] is None or refresh_base:
                 st["prev"] = cur
 
+        identical = False
         if ref is None or len(ref) != len(cur):
             value, ratio, rgb = 0.0, 0.0, self._mean_rgb(cur)
+        elif cur == ref:
+            # 字节级完全一致：跳过差异计算（静态画面省 CPU）
+            identical = True
+            value, ratio = 0.0, 0.0
+            rgb = st["rgb"]
         else:
             value, ratio, rgb = compute_diff(cur, ref, w, h,
                                              int(rule.get("pixel_tol", 18)),
@@ -1446,14 +1739,17 @@ class Engine:
         # 缩略图（只给当前预览的规则生成，1 秒一张，小尺寸）
         if (self._preview_on and rid == self._preview_rid
                 and now - st["thumb_ts"] >= 1.0):
-            tw, th, rgb_data = 0, 0, None
-            try:
-                rgb_data, tw, th = make_thumb(cur, w, h, 160, 100)
-            except Exception:
-                pass
-            if rgb_data:
-                st["thumb"], st["thumb_w"], st["thumb_h"] = rgb_data, tw, th
-            st["thumb_ts"] = now
+            if identical and st.get("thumb"):
+                st["thumb_ts"] = now       # 画面没变，沿用上一张
+            else:
+                tw, th, rgb_data = 0, 0, None
+                try:
+                    rgb_data, tw, th = make_thumb(cur, w, h, 160, 100)
+                except Exception:
+                    pass
+                if rgb_data:
+                    st["thumb"], st["thumb_w"], st["thumb_h"] = rgb_data, tw, th
+                st["thumb_ts"] = now
 
         if self._paused:
             st["alerting"] = False
@@ -1583,8 +1879,10 @@ class PopupManager:
         self._timers = {}
         self._info = {}
 
-    def show(self, rule, value=0.0, ratio=0.0, rect=None, force_through=False):
-        """按配置的区域显示弹窗；force_through 时强制点击穿透（防止挡住点击）。"""
+    def show(self, rule, value=0.0, ratio=0.0, rect=None, force_through=False,
+             merged=None):
+        """按配置的区域显示弹窗；force_through 时强制点击穿透（防止挡住点击）。
+        merged 不为空时表示这是合并弹窗，其中是最近触发过的规则名。"""
         cfg = rule["actions"]["popup"]
         color = cfg.get("color") or "#ff1f1f"
         text_color = cfg.get("text_color") or "#ffffff"
@@ -1600,11 +1898,19 @@ class PopupManager:
 
         title = (cfg.get("text") or "").strip()
         if not title:
-            title = "⚠ 检测到变化：%s" % rule.get("name", "")
+            if merged and len(merged) > 1:
+                shown = "、".join(merged[:3])
+                if len(merged) > 3:
+                    shown += " 等 %d 条" % len(merged)
+                title = "⚠ 检测到 %d 条规则变化：%s" % (len(merged), shown)
+            else:
+                title = "⚠ 检测到变化：%s" % rule.get("name", "")
         rr = rule_screen_rect(rule) or tuple(rule["rect"])
         sub = "%s  ·  色差 %.1f   变化像素 %.1f%%   区域 %d,%d %d×%d" % (
             time.strftime("%H:%M:%S"), value, ratio * 100.0,
             rr[0], rr[1], rr[2], rr[3])
+        if merged and len(merged) > 1:
+            sub = "合并提醒（%d 条）  ·  " % len(merged) + sub
 
         try:
             win = tk.Toplevel(self.root)
@@ -1745,6 +2051,12 @@ class PopupManager:
         for w in list(self._windows):
             self.close(w, force=True)
 
+    def close_through(self):
+        """只关闭“点击穿透”的弹窗（合并提醒时用，留着模态弹窗不打断用户操作）。"""
+        for w in list(self._windows):
+            if (self._info.get(w) or {}).get("ct"):
+                self.close(w, force=True)
+
 
 # ----------------------------------------------------------------------------
 # F. 声音
@@ -1801,11 +2113,13 @@ def play_sound(cfg, stop_event=None):
 class ClickSequence(threading.Thread):
     """按顺序执行一条规则的多步点击：每步可设点击次数与“之后等待”，整体可循环。"""
 
-    def __init__(self, app, rule_id, cfg):
+    def __init__(self, app, rule_id, cfg, relative=False, hwnd=0):
         super().__init__(daemon=True, name="pixel-watch-clicks")
         self.app = app
         self.rule_id = rule_id
         self.cfg = json.loads(json.dumps(cfg))
+        self.relative = bool(relative)
+        self.hwnd = int(hwnd or 0)
         self.token = uuid.uuid4().hex[:8]
         self._stop = threading.Event()
 
@@ -1836,6 +2150,14 @@ class ClickSequence(threading.Thread):
                         reason = "紧急停止保护中"
                         return
                     x, y = int(st["x"]), int(st["y"])
+                    if self.relative:
+                        o = client_origin(self.hwnd)
+                        if not o:
+                            app.post_log("点击序列中止：目标窗口已不存在，无法换算相对坐标。", "err")
+                            reason = "目标窗口不存在"
+                            return
+                        x += o[0]
+                        y += o[1]
                     if not (vx <= x < vx + vw and vy <= y < vy + vh):
                         app.post_log("点击序列中止：(%d,%d) 不在屏幕范围内。" % (x, y), "err")
                         reason = "坐标越界"
@@ -2280,6 +2602,8 @@ class App:
         self._last_preview_ts = None
         self._preview_photo = None
         self._last_trigger = ""
+        self.history = normalize_history(self.cfg.get("history"))
+        self._recent_fires = []
         self._closing = False
         self._after_jobs = set()
         self._row_cache = {}
@@ -2291,6 +2615,7 @@ class App:
         self._start_hotkeys()
         self.engine.start()
         self.engine.sync(self.rules)
+        self.engine.set_schedule(self.cfg.get("schedule"))
         self._after(50, self._pump)
         self._after(300, self._tick)
 
@@ -2389,6 +2714,9 @@ class App:
         self.btn_monitor = ttk.Button(bar, text="▶ 开始监控", command=self._toggle_monitor)
         self.btn_monitor.pack(side="left")
         ttk.Button(bar, text="■ 紧急停止", command=self._emergency_stop).pack(side="left", padx=(6, 0))
+        self.v_dry = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar, text="演练模式", variable=self.v_dry,
+                        command=self._on_dry_change).pack(side="left", padx=(12, 0))
         ttk.Label(bar, text="  F9 开始/暂停   F12 紧急停止",
                   foreground="#666").pack(side="left", padx=8)
         ttk.Button(bar, text="使用帮助", command=self._help).pack(side="right")
@@ -2432,13 +2760,16 @@ class App:
         self.tab_mon = ttk.Frame(self.notebook, padding=10)
         self.tab_act = ttk.Frame(self.notebook, padding=10)
         self.tab_sched = ttk.Frame(self.notebook, padding=10)
+        self.tab_hist = ttk.Frame(self.notebook, padding=10)
         self.notebook.add(self.tab_mon, text="  监测设置  ")
         self.notebook.add(self.tab_act, text="  触发动作  ")
         self.notebook.add(self.tab_sched, text="  监控计划  ")
+        self.notebook.add(self.tab_hist, text="  触发历史  ")
 
         self._build_tab_monitor(self.tab_mon)
         self._build_tab_actions(self.tab_act)
         self._build_tab_schedule(self.tab_sched)
+        self._build_tab_history(self.tab_hist)
 
         # 日志
         logf = ttk.LabelFrame(outer, text="运行日志", padding=4)
@@ -2497,7 +2828,9 @@ class App:
         self.lbl_window = ttk.Label(row, text="（未选择窗口）", foreground="#555", width=18)
         self.lbl_window.pack(side="left")
         ttk.Button(row, text="选择窗口…", command=self._pick_window).pack(side="left", padx=(6, 10))
-        ttk.Label(row, text="（坐标相对客户区）", foreground="#777").pack(side="left")
+        self.v_winrebind = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row, text="失效自动重绑", variable=self.v_winrebind).pack(side="left")
+        ttk.Label(row, text="（坐标相对客户区）", foreground="#777").pack(side="left", padx=(8, 0))
 
         row = ttk.Frame(f)
         row.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(0, 8))
@@ -2572,6 +2905,7 @@ class App:
         btns = ttk.Frame(info)
         btns.pack(anchor="w", pady=12)
         ttk.Button(btns, text="采集基准（以当前画面为参照）", command=self._capture_baseline).pack(anchor="w", pady=2)
+        ttk.Button(btns, text="刷新预览一次（暂停时用）", command=self._refresh_preview).pack(anchor="w", pady=2)
         ttk.Button(btns, text="立即试运行一次（弹窗/声音/点击）", command=self._test_rule).pack(anchor="w", pady=2)
 
     def _build_tab_actions(self, f):
@@ -2688,6 +3022,8 @@ class App:
 
         r = ttk.Frame(g3)
         r.pack(fill="x", pady=(6, 0))
+        self.v_crel = tk.BooleanVar(value=False)
+        ttk.Checkbutton(r, text="坐标相对目标窗口客户区", variable=self.v_crel).pack(side="left", padx=(0, 18))
         ttk.Label(r, text="每分钟最多").pack(side="left")
         self.v_cpm = tk.StringVar(value="30")
         ttk.Spinbox(r, from_=1, to=600, width=5,
@@ -2749,8 +3085,35 @@ class App:
         ttk.Button(r, text="试跑整段序列", command=self._test_sequence).pack(side="left", padx=(6, 0))
         ttk.Button(r, text="停止点击", width=8, command=self._stop_clicks).pack(side="left", padx=(6, 0))
         ttk.Label(g3, text="按顺序执行每个步骤；「次数」是本步点击几下，「后等待」是这一步做完后隔多久做下一步；"
-                           "「整体循环」会把整段序列重复多次。每 60 秒最多 30 次点击，超限自动中止。",
+                           "「整体循环」会把整段序列重复多次。每 60 秒最多 30 次点击，超限自动中止。\n"
+                           "勾选「坐标相对目标窗口客户区」后，步骤坐标以窗口客户区左上角为原点，窗口移动也会点对位置"
+                           "（需抓取方式为「指定窗口」）；「拾取坐标并添加」会自动换算。",
                   foreground="#777", wraplength=640, justify="left").pack(anchor="w", pady=(8, 0))
+
+        g4 = ttk.LabelFrame(f, text=" 键盘动作（组合键） ", padding=10)
+        g4.grid(row=3, column=0, sticky="ew", pady=(10, 0))
+        r = ttk.Frame(g4)
+        r.pack(fill="x")
+        self.v_keys = tk.BooleanVar(value=False)
+        ttk.Checkbutton(r, text="启用", variable=self.v_keys).pack(side="left")
+        ttk.Label(r, text="触发后延迟").pack(side="left", padx=(18, 4))
+        self.v_kdelay = tk.StringVar(value="300")
+        ttk.Spinbox(r, from_=0, to=600000, increment=50, width=6,
+                    textvariable=self.v_kdelay).pack(side="left")
+        ttk.Label(r, text="ms").pack(side="left", padx=(2, 16))
+        ttk.Label(r, text="组合键").pack(side="left")
+        self.v_kcombo = tk.StringVar()
+        ttk.Entry(r, textvariable=self.v_kcombo, width=26).pack(side="left", padx=(4, 8))
+        ttk.Button(r, text="发送测试", command=self._test_keys).pack(side="left")
+        r = ttk.Frame(g4)
+        r.pack(fill="x", pady=(8, 0))
+        self.v_notify = tk.BooleanVar(value=False)
+        ttk.Checkbutton(r, text="同时显示 Windows 通知（右下角托盘气泡）",
+                        variable=self.v_notify).pack(side="left")
+        ttk.Label(g4, text="用 + 连接，例如 ctrl+shift+s、ctrl+enter、alt+f4、enter。"
+                           "支持 ctrl / shift / alt / win、字母数字、F1–F12、Enter / Esc / Tab / "
+                           "Space / 方向键 / Home / End / PageUp / PageDown 等。",
+                  foreground="#777", wraplength=680, justify="left").pack(anchor="w", pady=(8, 0))
 
     # ---------------- 规则与表单 ----------------
     def _load_form(self):
@@ -2769,6 +3132,7 @@ class App:
             self.v_w.set(str(r["rect"][2]))
             self.v_h.set(str(r["rect"][3]))
             self.v_capture.set(_combo_label(CAPTURE_OPTS, r.get("capture", "screen")))
+            self.v_winrebind.set(bool((r.get("window") or {}).get("auto_rebind", True)))
             self._update_window_label()
             self.v_interval.set(str(r["interval_ms"]))
             self.v_compare.set(_combo_label(MODE_OPTS, r["compare"]))
@@ -2810,6 +3174,13 @@ class App:
             self.v_cdelay.set(str(c.get("delay_ms", 300)))
             self.v_cloop.set(str(c.get("loop", 1)))
             self.v_silent.set(bool(c.get("silent", True)))
+            self.v_crel.set(bool(c.get("relative", False)))
+
+            k = a.get("keys") or normalize_keys({})
+            self.v_keys.set(bool(k.get("enabled", False)))
+            self.v_kdelay.set(str(k.get("delay_ms", 300)))
+            self.v_kcombo.set(k.get("combo") or "")
+            self.v_notify.set(bool((a.get("notify") or {}).get("enabled", False)))
             self._fill_steps_tree(c.get("steps") or [])
             if c.get("steps"):
                 self.steps_tree.selection_set("0")
@@ -2821,6 +3192,8 @@ class App:
             for i in range(7):
                 self.v_day_on[i].set(sc["days"][i]["on"])
                 self.v_day_ranges[i].set(format_ranges(sc["days"][i]["ranges"]))
+            self.v_rule_sched.set(isinstance(r.get("schedule"), dict))
+            self._refresh_rule_sched_label()
 
             self._last_preview_ts = None
             self.preview.delete("all")
@@ -2830,12 +3203,13 @@ class App:
     def _form_vars(self):
         names = ["v_name", "v_enabled", "v_x", "v_y", "v_w", "v_h", "v_interval",
                  "v_compare", "v_metric", "v_thresh", "v_tol", "v_cool", "v_repeat", "v_confirm",
-                 "v_capture",
+                 "v_capture", "v_winrebind",
                  "v_cpm",
                  "v_pop", "v_pop_color", "v_pop_dur", "v_pop_blink", "v_pop_alpha",
                  "v_pop_ct", "v_pop_text", "v_pop_area", "v_px", "v_py", "v_pw", "v_ph",
                  "v_snd", "v_snd_kind", "v_snd_rep",
-                 "v_click", "v_cdelay", "v_cloop", "v_silent",
+                 "v_click", "v_cdelay", "v_cloop", "v_silent", "v_crel",
+                 "v_keys", "v_kdelay", "v_kcombo", "v_notify",
                  "v_sched_enabled", "v_sched_auto"]
         vars_ = [getattr(self, n) for n in names if hasattr(self, n)]
         for arr in ("v_day_on", "v_day_ranges"):
@@ -2882,6 +3256,7 @@ class App:
                 max(1, int(_num(self.v_w, 100))), max(1, int(_num(self.v_h, 100))),
             ]
             r["capture"] = _combo_key(self.v_capture, CAPTURE_OPTS, "screen")
+            r.setdefault("window", {})["auto_rebind"] = bool(self.v_winrebind.get())
             hwnd = int((r.get("window") or {}).get("hwnd") or 0)
             if r["capture"] == "window" and hwnd and user32.IsWindow(hwnd):
                 cw, ch = client_size(hwnd)
@@ -2932,7 +3307,19 @@ class App:
             c["delay_ms"] = max(0, min(600000, int(_num(self.v_cdelay, 300))))
             c["loop"] = max(1, min(999, int(_num(self.v_cloop, 1))))
             c["silent"] = bool(self.v_silent.get())
+            c["relative"] = bool(self.v_crel.get())
             normalize_click(c)  # 保证 steps 结构存在
+
+            k = r["actions"].get("keys")
+            if not isinstance(k, dict):
+                k = r["actions"]["keys"] = normalize_keys({})
+            k["enabled"] = bool(self.v_keys.get())
+            k["delay_ms"] = max(0, min(600000, int(_num(self.v_kdelay, 300))))
+            k["combo"] = self.v_kcombo.get().strip()
+            n = r["actions"].get("notify")
+            if not isinstance(n, dict):
+                n = r["actions"]["notify"] = normalize_notify({})
+            n["enabled"] = bool(self.v_notify.get())
         except Exception as e:
             self._log("输入解析失败：%s" % e, "err")
             return
@@ -2943,6 +3330,7 @@ class App:
             "days": [{"on": bool(self.v_day_on[i].get()),
                       "ranges": parse_ranges_text(self.v_day_ranges[i].get())}
                      for i in range(7)],
+            "exceptions": (self.cfg.get("schedule") or {}).get("exceptions") or [],
         })
         if sched != self.cfg.get("schedule"):
             self.cfg["schedule"] = sched
@@ -2955,6 +3343,7 @@ class App:
                 self._loading = False
             self._reconcile()
 
+        self.engine.set_schedule(self.cfg.get("schedule"))
         self.engine.sync(self.rules)
         self._refresh_tree()
         self._schedule_save()
@@ -2976,6 +3365,7 @@ class App:
             except Exception:
                 pass
         self.cfg["rules"] = self.rules
+        self.cfg["history"] = self.history
         try:
             save_config(self.cfg_path, self.cfg)
         except Exception as e:
@@ -3043,6 +3433,7 @@ class App:
             "days": [{"on": bool(self.v_day_on[i].get()),
                       "ranges": parse_ranges_text(self.v_day_ranges[i].get())}
                      for i in range(7)],
+            "exceptions": (self.cfg.get("schedule") or {}).get("exceptions") or [],
         })
         if sched != self.cfg.get("schedule"):
             self.cfg["schedule"] = sched
@@ -3055,6 +3446,7 @@ class App:
                 self._loading = False
             self._reconcile()
 
+        self.engine.set_schedule(self.cfg.get("schedule"))
         self.engine.sync(self.rules)
         self._refresh_tree()
         self._schedule_save()
@@ -3159,11 +3551,16 @@ class App:
         return time.localtime()
 
     def _runtime_blockers(self):
-        """当前阻碍监控运行的原因：schedule（不在计划时间段）/ lock（锁屏）。"""
+        """当前阻碍监控运行的原因：schedule（不在计划时间段）/ lock（锁屏）。
+        全局计划只对“没有独立计划”的规则生效；有独立计划时交给引擎逐条门控。"""
         blockers = []
         sched = self.cfg.get("schedule") or {}
-        if sched.get("enabled") and not schedule_allows(sched, self._now()):
-            blockers.append("schedule")
+        if sched.get("enabled"):
+            followers = [r for r in self.rules
+                         if r.get("enabled", True)
+                         and not isinstance(r.get("schedule"), dict)]
+            if followers and not schedule_allows(sched, self._now()):
+                blockers.append("schedule")
         now = time.time()
         if now - self._last_lock_check >= 1.0:
             self._last_lock_check = now
@@ -3216,14 +3613,29 @@ class App:
             pass
 
     def _update_sched_state(self):
+        r = self.rules[self.current] if self.current is not None and self.current < len(self.rules) else None
+        own = (r or {}).get("schedule")
+        if isinstance(own, dict):
+            if not own.get("enabled"):
+                txt = "当前规则：独立计划未启用（该规则持续运行）。"
+            elif schedule_allows(own, self._now()):
+                txt = "当前规则：在独立计划时间段内（允许监控）。"
+            else:
+                txt = "当前规则：独立计划外（仅该规则暂停，其他规则不受影响）。"
+            try:
+                if self.lbl_sched_state.cget("text") != txt:
+                    self.lbl_sched_state.configure(text=txt)
+            except Exception:
+                pass
+            return
         sched = self.cfg.get("schedule") or {}
         if not sched.get("enabled"):
-            txt = "计划未启用：点「开始监控」后持续运行。"
+            txt = "全局计划未启用：点「开始监控」后持续运行。"
         elif schedule_allows(sched, self._now()):
-            txt = "现在：在计划时间段内（允许监控）。"
+            txt = "现在：在全局计划时间段内（允许监控）。"
         else:
             hint = self._schedule_hint()
-            txt = "现在：计划外（自动暂停）。" + (" " + hint if hint else "")
+            txt = "现在：全局计划外（自动暂停）。" + (" " + hint if hint else "")
         try:
             if self.lbl_sched_state.cget("text") != txt:
                 self.lbl_sched_state.configure(text=txt)
@@ -3233,6 +3645,11 @@ class App:
     def _schedule_hint(self):
         sched = self.cfg.get("schedule") or {}
         if not sched.get("enabled"):
+            return ""
+        followers = [r for r in self.rules
+                     if r.get("enabled", True)
+                     and not isinstance(r.get("schedule"), dict)]
+        if not followers:
             return ""
         nxt = self._next_start_text()
         return ("下次自动开始：%s" % nxt) if nxt else "当前在计划内"
@@ -3315,14 +3732,42 @@ class App:
             acts.append("声音")
         if a["click"]["enabled"]:
             acts.append(click_summary(a["click"]))
+        if (a.get("keys") or {}).get("enabled"):
+            acts.append("按键")
+        if (a.get("notify") or {}).get("enabled"):
+            acts.append("通知")
         self._log("⚠ 触发「%s」 色差=%.1f 变化=%.1f%% → %s" % (
             rule["name"], value, ratio * 100.0, " / ".join(acts) or "无动作"), "warn")
         self._run_actions(rule, value, ratio, test=False)
 
+    def _merged_names(self, rule):
+        """返回合并弹窗应列出的规则名（含本次）；无需合并时返回 None。"""
+        try:
+            if self.v_merge is not None and not self.v_merge.get():
+                return None
+            win = max(1, int(_num(self.v_merge_win, 8)))
+        except Exception:
+            win = 8
+        now = time.monotonic()
+        self._recent_fires.append((now, rule.get("name", "")))
+        self._recent_fires = [(t, n) for t, n in self._recent_fires if now - t <= win]
+        names = []
+        for _, n in self._recent_fires:
+            if n not in names:
+                names.append(n)
+        return names if len(names) > 1 else None
+
     def _click_points_of(self, rule):
+        """点击坐标（相对模式下换算成屏幕绝对坐标，用于弹窗遮挡判断）。"""
         c = rule["actions"]["click"]
-        return [(int(st.get("x", 0)), int(st.get("y", 0)))
-                for st in (c.get("steps") or []) if isinstance(st, dict)]
+        pts = [(int(st.get("x", 0)), int(st.get("y", 0)))
+               for st in (c.get("steps") or []) if isinstance(st, dict)]
+        if c.get("relative") and rule.get("capture") == "window":
+            hwnd = int((rule.get("window") or {}).get("hwnd") or 0)
+            o = client_origin(hwnd)
+            if o and pts:
+                pts = [(x + o[0], y + o[1]) for x, y in pts]
+        return pts
 
     def _popup_covers_click(self, rule):
         """弹窗矩形是否盖住了“本次或正在执行的”任何点击坐标。"""
@@ -3340,6 +3785,28 @@ class App:
         click = a["click"]
         modal = pop["enabled"] and not pop.get("click_through", True)
 
+        acts = []
+        if pop["enabled"]:
+            acts.append("弹窗")
+        if a["sound"]["enabled"]:
+            acts.append("声音")
+        if click["enabled"]:
+            acts.append(click_summary(click))
+        keys = a.get("keys") or {}
+        if keys.get("enabled"):
+            acts.append("按键")
+        if (a.get("notify") or {}).get("enabled"):
+            acts.append("通知")
+        self._record_trigger(rule, value, ratio, acts, test=test)
+        if getattr(self, "v_dry", None) is not None and self.v_dry.get():
+            self._log("🧪 演练「%s」：本应执行 %s（已跳过真实动作）。" % (
+                rule.get("name", ""), " / ".join(acts) or "无动作"), "ok")
+            return
+        merged = self._merged_names(rule) if pop["enabled"] else None
+
+        if keys.get("enabled") and (keys.get("combo") or "").strip():
+            self._after(max(0, int(keys.get("delay_ms", 300))), self._do_keys, rule)
+
         if click["enabled"]:
             delay = int(click.get("delay_ms", 300))
             if modal:
@@ -3352,10 +3819,23 @@ class App:
             if not pop.get("click_through", True) and self._popup_covers_click(rule):
                 force = True
                 self._log("弹窗会盖住点击位置，本次已强制点击穿透，确保点击不被挡住。", "warn")
-            self.popups.show(rule, value, ratio, force_through=force)
+            if merged:
+                self.popups.close_through()
+            self.popups.show(rule, value, ratio, force_through=force, merged=merged)
 
         if a["sound"]["enabled"]:
             self._play_sound(a["sound"])
+
+        if (a.get("notify") or {}).get("enabled"):
+            tray = getattr(self, "tray", None)
+            if tray is not None and getattr(self, "tray_ok", False):
+                try:
+                    tray.show_balloon(
+                        "Pixel Watch · %s" % rule.get("name", ""),
+                        "色差 %.1f · 变化像素 %.1f%% · %s" % (
+                            value, ratio * 100.0, time.strftime("%H:%M:%S")))
+                except Exception:
+                    pass
 
     def _play_sound(self, cfg):
         if not self._sound_busy.acquire(blocking=False):
@@ -3399,7 +3879,12 @@ class App:
             if closed:
                 self._log("点击前已关闭 %d 个挡住点击位置的弹窗。" % closed, "warn")
             self._active_click_points = pts
-            seq = ClickSequence(self, rule.get("id"), cfg)
+            hwnd = int((rule.get("window") or {}).get("hwnd") or 0)
+            relative = bool(cfg.get("relative")) and rule.get("capture") == "window"
+            if relative and not hwnd:
+                self._log("相对坐标模式：目标窗口句柄丢失，将改用绝对坐标。", "warn")
+                relative = False
+            seq = ClickSequence(self, rule.get("id"), cfg, relative, hwnd)
             self._click_seq = seq
             self._active_click_token = seq.token
             seq.start()
@@ -3478,6 +3963,7 @@ class App:
     def _tick(self):
         try:
             self._sync_preview_target()
+            self._try_rebind_windows()
             self._update_perf_hint()
             if self.current is not None and 0 <= self.current < len(self.rules):
                 r = self.rules[self.current]
@@ -3486,7 +3972,12 @@ class App:
             self._refresh_tree()
             self._reconcile()
             if not self.engine.paused:
+                now = self._now()
+                off = [r for r in self.rules if r.get("enabled", True)
+                       and not rule_schedule_allows(r, self.cfg.get("schedule"), now)]
                 txt = "状态：监控中 · 规则 %d 条" % sum(1 for x in self.rules if x["enabled"])
+                if off:
+                    txt += "（%d 条在计划外暂停采样）" % len(off)
             elif "lock" in self._blockers:
                 txt = "状态：已暂停 · 系统锁屏（解锁后自动恢复）"
             elif "schedule" in self._blockers:
@@ -3501,6 +3992,8 @@ class App:
             self._update_sched_state()
             if self._last_trigger:
                 txt += "   |   上次触发：%s" % self._last_trigger
+            if getattr(self, "v_dry", None) is not None and self.v_dry.get():
+                txt += "   |   🧪 演练模式（不执行真实动作）"
             txt += "   |   配置：%s" % self.cfg_path
             if self.status.cget("text") != txt:
                 self.status.configure(text=txt)
@@ -3542,7 +4035,9 @@ class App:
             self.lbl_stat2.configure(text="")
             self.lbl_stat3.configure(text="")
             return
-        if st.get("err"):
+        if self.engine.paused:
+            t1 = "状态：已暂停（未抓屏，可点“刷新预览一次”）"
+        elif st.get("err"):
             t1 = "⚠ " + st["err"]
         elif st.get("pending"):
             t1 = "状态：待确认（剩余 %s）" % fmt_duration(st.get("pending_left", 0))
@@ -3636,7 +4131,339 @@ class App:
                   foreground="#777", justify="left", wraplength=680).grid(
             row=3, column=0, columnspan=4, sticky="w", pady=(14, 0))
         self.lbl_sched_state = ttk.Label(f, text="", font=("Microsoft YaHei UI", 10, "bold"))
-        self.lbl_sched_state.grid(row=4, column=0, columnspan=4, sticky="w", pady=(10, 0))
+        self.lbl_sched_state.grid(row=5, column=0, columnspan=4, sticky="w", pady=(10, 0))
+
+        gf = ttk.LabelFrame(f, text=" 当前规则的独立计划 ", padding=8)
+        gf.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(14, 0))
+        self.v_rule_sched = tk.BooleanVar(value=False)
+        ttk.Checkbutton(gf, text="当前规则使用独立计划（覆盖全局计划）",
+                        variable=self.v_rule_sched,
+                        command=self._on_rule_sched_toggle).pack(side="left")
+        ttk.Button(gf, text="编辑独立计划…",
+                   command=self._edit_rule_schedule).pack(side="left", padx=10)
+        self.lbl_rule_sched = ttk.Label(gf, text="跟随全局计划", foreground="#555")
+        self.lbl_rule_sched.pack(side="left", padx=8)
+
+        self.v_autostart = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, text="开机自动启动（当前用户，启动后缩到托盘）",
+                        variable=self.v_autostart,
+                        command=self._on_autostart).grid(
+            row=6, column=0, columnspan=4, sticky="w", pady=(14, 0))
+        try:
+            self.v_autostart.set(autostart_status()[0])
+        except Exception:
+            pass
+
+    def _on_autostart(self):
+        want = bool(self.v_autostart.get())
+        if autostart_set(want):
+            self._log("已%s开机自动启动（写入当前用户注册表 Run 键）。" %
+                      ("开启" if want else "关闭"), "ok")
+        else:
+            self.v_autostart.set(not want)
+            self._log("设置开机自启失败，可能被安全软件拦截。", "err")
+
+    # ---------------- 每条规则的独立计划 ----------------
+    def _refresh_rule_sched_label(self):
+        r = self.rules[self.current] if (self.current is not None
+                                        and 0 <= self.current < len(self.rules)) else None
+        own = (r or {}).get("schedule")
+        if not isinstance(own, dict):
+            txt = "跟随全局计划"
+        elif not own.get("enabled"):
+            txt = "独立计划未启用（该规则持续运行）"
+        else:
+            parts = []
+            for i, d in enumerate(own.get("days") or []):
+                if d.get("on"):
+                    parts.append("%s %s" % (DAY_NAMES[i],
+                                            format_ranges(d.get("ranges")) or "未设时段"))
+            txt = "；".join(parts) if parts else "没有任何启用的星期"
+            n = len(own.get("exceptions") or [])
+            if n:
+                txt += "；日期例外 %d 条" % n
+        try:
+            if self.lbl_rule_sched.cget("text") != txt:
+                self.lbl_rule_sched.configure(text=txt)
+        except Exception:
+            pass
+
+    def _on_rule_sched_toggle(self):
+        if self._loading or self.current is None:
+            return
+        r = self.rules[self.current]
+        if self.v_rule_sched.get():
+            if not isinstance(r.get("schedule"), dict):
+                base = normalize_schedule(self.cfg.get("schedule"))
+                base["enabled"] = True
+                r["schedule"] = base
+            self._log("规则「%s」已启用独立计划（不再受全局计划影响）。" % r["name"], "ok")
+        else:
+            r["schedule"] = None
+            self._log("规则「%s」已改为跟随全局计划。" % r["name"])
+        self.engine.sync(self.rules)
+        self._refresh_rule_sched_label()
+        self._refresh_tree()
+        self._reconcile()
+        self._schedule_save()
+
+    def _edit_rule_schedule(self):
+        if self.current is None:
+            self._log("请先选中一条规则。", "warn")
+            return
+        r = self.rules[self.current]
+        own = r.get("schedule")
+        if not isinstance(own, dict):
+            own = normalize_schedule(self.cfg.get("schedule"))
+            own["enabled"] = True
+        sched = json.loads(json.dumps(own))
+        self.v_rule_sched.set(True)
+
+        top = tk.Toplevel(self.root)
+        top.title("独立计划 · %s" % r["name"])
+        top.transient(self.root)
+        top.resizable(False, False)
+        body = ttk.Frame(top, padding=14)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="这条规则只在自己勾选的星期/时间段内采样和触发，不受全局计划影响。",
+                  foreground="#555").pack(anchor="w", pady=(0, 8))
+
+        grid = ttk.Frame(body)
+        grid.pack(fill="x")
+        heads = ["星期", "启用", "时间段", "操作"]
+        for c, h in enumerate(heads):
+            ttk.Label(grid, text=h, foreground="#555").grid(
+                row=0, column=c, padx=(0, 12), pady=(0, 4), sticky="w")
+        day_vars = []
+        range_vars = []
+        for i in range(7):
+            d = sched["days"][i] if i < len(sched["days"]) else {"on": False, "ranges": []}
+            onv = tk.BooleanVar(value=bool(d.get("on")))
+            rgv = tk.StringVar(value=format_ranges(d.get("ranges")))
+            day_vars.append(onv)
+            range_vars.append(rgv)
+            ttk.Label(grid, text=DAY_NAMES[i], width=5).grid(row=i + 1, column=0, sticky="w")
+            ttk.Checkbutton(grid, variable=onv).grid(row=i + 1, column=1, sticky="w")
+            ttk.Label(grid, textvariable=rgv, width=30, anchor="w",
+                      relief="groove", padding=(5, 2)).grid(
+                row=i + 1, column=2, sticky="w", padx=(0, 6))
+            ttk.Button(
+                grid, text="设置…", width=7,
+                command=lambda d=i: self._edit_rule_day(range_vars[d])).grid(
+                row=i + 1, column=3, sticky="w")
+
+        ttk.Separator(body, orient="horizontal").pack(fill="x", pady=12)
+        ttk.Label(body, text="日期例外（节假日 / 特批日期，优先于上面的星期时段）",
+                  foreground="#555").pack(anchor="w", pady=(0, 6))
+        exc_box = ttk.Frame(body)
+        exc_box.pack(fill="x")
+        exc_tree = ttk.Treeview(exc_box, columns=("date", "mode"), show="headings",
+                                height=4, selectmode="browse")
+        for c, h, w in (("date", "日期", 130), ("mode", "行为", 150)):
+            exc_tree.heading(c, text=h)
+            exc_tree.column(c, width=w, anchor="w")
+        exc_tree.pack(side="left", fill="x", expand=True)
+
+        def refresh_exc():
+            for iid in exc_tree.get_children():
+                exc_tree.delete(iid)
+            for e in sched["exceptions"]:
+                exc_tree.insert("", "end", values=(
+                    e["date"], "当天暂停" if e.get("mode") == "off" else "当天强制监控"))
+
+        refresh_exc()
+
+        add_bar = ttk.Frame(body)
+        add_bar.pack(fill="x", pady=(6, 0))
+        ttk.Label(add_bar, text="日期").pack(side="left")
+        date_var = tk.StringVar(value=time.strftime("%Y-%m-%d"))
+        ttk.Entry(add_bar, textvariable=date_var, width=12).pack(side="left", padx=(4, 8))
+        mode_var = tk.StringVar(value="当天暂停")
+        ttk.Combobox(add_bar, textvariable=mode_var, state="readonly", width=14,
+                     values=["当天暂停", "当天强制监控"]).pack(side="left")
+        ttk.Button(add_bar, text="＋ 添加", width=8,
+                   command=lambda: add_exc()).pack(side="left", padx=(8, 0))
+        ttk.Button(add_bar, text="删除选中", width=9,
+                   command=lambda: del_exc()).pack(side="left", padx=(6, 0))
+
+        def add_exc():
+            nd = normalize_date(date_var.get())
+            if not nd:
+                messagebox.showinfo("日期格式", "请输入 YYYY-MM-DD 格式的日期，例如 2026-10-01。",
+                                    parent=top)
+                return
+            ds = "%04d-%02d-%02d" % nd
+            mode = "on" if mode_var.get().startswith("当天强制") else "off"
+            sched["exceptions"] = [e for e in sched["exceptions"] if e.get("date") != ds]
+            sched["exceptions"].append({"date": ds, "mode": mode, "note": ""})
+            sched["exceptions"].sort(key=lambda x: x["date"])
+            refresh_exc()
+
+        def del_exc():
+            sel = exc_tree.selection()
+            if not sel:
+                return
+            ds = exc_tree.item(sel[0], "values")[0]
+            sched["exceptions"] = [e for e in sched["exceptions"] if e.get("date") != ds]
+            refresh_exc()
+
+        foot = ttk.Frame(body)
+        foot.pack(fill="x", pady=(12, 0))
+        ttk.Button(foot, text="取消", command=top.destroy).pack(side="right")
+
+        def ok():
+            days = []
+            for i in range(7):
+                days.append({"on": bool(day_vars[i].get()),
+                             "ranges": parse_ranges_text(range_vars[i].get())})
+            r["schedule"] = normalize_schedule({
+                "enabled": True, "auto_start": True,
+                "days": days, "exceptions": sched["exceptions"],
+            })
+            self.v_rule_sched.set(True)
+            self.engine.sync(self.rules)
+            self._refresh_rule_sched_label()
+            self._refresh_tree()
+            self._reconcile()
+            self._schedule_save()
+            self._log("规则「%s」的独立计划已更新。" % r["name"], "ok")
+            top.destroy()
+
+        ttk.Button(foot, text="确定", command=ok).pack(side="right", padx=(0, 6))
+        top.update_idletasks()
+        try:
+            top.grab_set()
+        except Exception:
+            pass
+        self.root.wait_window(top)
+        self.v_rule_sched.set(isinstance(r.get("schedule"), dict))
+        self._refresh_rule_sched_label()
+
+    def _edit_rule_day(self, range_var):
+        vals = self._ask_ranges("设置时间段", parse_ranges_text(range_var.get()))
+        if vals is not None:
+            range_var.set(format_ranges(vals))
+
+    def _build_tab_history(self, f):
+        top = ttk.Frame(f)
+        top.grid(row=0, column=0, sticky="ew", pady=(0, 9))
+        st = self.cfg.get("settings") or {}
+        self.v_merge = tk.BooleanVar(value=bool(st.get("merge_popups", True)))
+        ttk.Checkbutton(top, text="多条规则同时触发时合并为一个弹窗",
+                        variable=self.v_merge,
+                        command=self._on_merge_setting).pack(side="left")
+        ttk.Label(top, text="合并窗口").pack(side="left", padx=(14, 4))
+        self.v_merge_win = tk.StringVar(value=str(st.get("merge_window_s", 8)))
+        ttk.Spinbox(top, from_=1, to=120, width=5, textvariable=self.v_merge_win,
+                    command=self._on_merge_setting).pack(side="left")
+        ttk.Label(top, text="秒").pack(side="left", padx=(2, 0))
+
+        cols = ("time", "name", "value", "pct", "acts", "mode")
+        self.hist_tree = ttk.Treeview(f, columns=cols, show="headings", height=14)
+        heads = {"time": "时间", "name": "规则", "value": "色差",
+                 "pct": "变化%", "acts": "动作", "mode": "模式"}
+        widths = {"time": 128, "name": 150, "value": 58, "pct": 66,
+                  "acts": 210, "mode": 60}
+        for c in cols:
+            self.hist_tree.heading(c, text=heads[c])
+            self.hist_tree.column(c, width=widths[c],
+                                  anchor="center" if c in ("value", "pct", "mode") else "w",
+                                  stretch=(c in ("name", "acts")))
+        hsb = ttk.Scrollbar(f, orient="horizontal", command=self.hist_tree.xview)
+        self.hist_tree.configure(xscrollcommand=hsb.set)
+        self.hist_tree.grid(row=1, column=0, sticky="nsew")
+        f.rowconfigure(1, weight=1)
+        f.columnconfigure(0, weight=1)
+
+        bar = ttk.Frame(f)
+        bar.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        self.lbl_hist_count = ttk.Label(bar, text="", foreground="#555")
+        self.lbl_hist_count.pack(side="left")
+        ttk.Button(bar, text="清空历史", command=self._clear_history).pack(side="right")
+
+        ttk.Label(f, text="每次真实触发、试运行、演练都会记录（最多保留 200 条，写入 config.json）。\n"
+                          "弹窗合并开启后，若多条规则在合并窗口内先后触发，屏幕上只保留一个弹窗并列出涉及的规则，"
+                          "避免弹窗互相覆盖。",
+                  foreground="#777", justify="left", wraplength=700).grid(
+            row=3, column=0, sticky="w", pady=(8, 0))
+        self._refresh_history_tree()
+
+    def _on_dry_change(self):
+        if self.v_dry.get():
+            self._log("🧪 演练模式已开启：仍会检测/记录，但不会弹窗、发声、点击或发送按键。", "warn")
+        else:
+            self._log("演练模式已关闭，触发将执行真实动作。")
+
+    def _on_merge_setting(self):
+        st = self.cfg.setdefault("settings", {})
+        st["merge_popups"] = bool(self.v_merge.get())
+        try:
+            st["merge_window_s"] = max(1, min(120, int(_num(self.v_merge_win, 8))))
+        except Exception:
+            st["merge_window_s"] = 8
+        self._schedule_save()
+
+    def _refresh_history_tree(self):
+        tree = getattr(self, "hist_tree", None)
+        if tree is None:
+            return
+        for iid in tree.get_children():
+            tree.delete(iid)
+        for it in self.history:
+            try:
+                ts = time.strftime("%m-%d %H:%M:%S", time.localtime(it["ts"]))
+            except Exception:
+                ts = "—"
+            mode = "演练" if it.get("dry") else ("试运行" if it.get("test") else "真实")
+            tree.insert("", "end", values=(ts, it.get("name", ""),
+                                           "%.1f" % float(it.get("value", 0)),
+                                           "%.2f" % float(it.get("pct", 0)),
+                                           it.get("acts", ""), mode))
+        try:
+            self.lbl_hist_count.configure(text="共 %d 条" % len(self.history))
+        except Exception:
+            pass
+
+    def _clear_history(self):
+        if not self.history:
+            self._log("触发历史已经是空的。")
+            return
+        self.history = []
+        self.cfg["history"] = []
+        self._refresh_history_tree()
+        if self._save_job:
+            try:
+                self.root.after_cancel(self._save_job)
+            except Exception:
+                pass
+            self._save_job = None
+        self._save_config()
+        self._log("已清空触发历史。")
+
+    def _record_trigger(self, rule, value, ratio, acts, test=False):
+        dry = bool(getattr(self, "v_dry", None) and self.v_dry.get())
+        now = time.time()
+        entry = {"ts": now, "name": rule.get("name", ""),
+                 "value": float(value), "pct": float(ratio) * 100.0,
+                 "acts": " / ".join(acts), "dry": dry, "test": bool(test)}
+        self.history.insert(0, entry)
+        if len(self.history) > 200:
+            del self.history[200:]
+        self.cfg["history"] = self.history
+        tree = getattr(self, "hist_tree", None)
+        if tree is not None:
+            try:
+                ts = time.strftime("%m-%d %H:%M:%S", time.localtime(now))
+                mode = "演练" if dry else ("试运行" if test else "真实")
+                tree.insert("", 0, values=(ts, entry["name"], "%.1f" % entry["value"],
+                                           "%.2f" % entry["pct"], entry["acts"], mode))
+                kids = tree.get_children()
+                for extra in kids[200:]:
+                    tree.delete(extra)
+                self.lbl_hist_count.configure(text="共 %d 条" % len(self.history))
+            except Exception:
+                pass
+        self._schedule_save()
 
     def _sched_quick(self, start, end):
         for i, v in enumerate(getattr(self, "v_day_on", [])):
@@ -3668,12 +4495,17 @@ class App:
                      width=3).pack(side="left")
         return fr, (hv, mv, sv)
 
-    def _edit_day_ranges(self, day):
-        cur = parse_ranges_text(self.v_day_ranges[day].get())
+    def _ask_ranges(self, title, ranges):
+        """通用时间段编辑对话框（时/分/秒下拉）；确定返回列表，取消返回 None。"""
+        cur = []
+        for r in ranges or []:
+            nr = normalize_range(r)
+            if nr:
+                cur.append(nr)
         if not cur:
             cur = [["09:00:00", "18:00:00"]]
         top = tk.Toplevel(self.root)
-        top.title("设置%s的监控时间段" % DAY_NAMES[day])
+        top.title(title)
         top.transient(self.root)
         top.resizable(False, False)
         body = ttk.Frame(top, padding=14)
@@ -3708,8 +4540,6 @@ class App:
 
         for r in cur[:8]:
             add_row(r[0], r[1])
-        if not rows:
-            add_row()
 
         bar = ttk.Frame(body)
         bar.pack(fill="x", pady=(10, 0))
@@ -3721,6 +4551,7 @@ class App:
             rows.clear()
 
         ttk.Button(bar, text="清空", width=6, command=clear_all).pack(side="left", padx=(8, 0))
+        result = {"val": None}
 
         def ok():
             vals = []
@@ -3730,7 +4561,7 @@ class App:
                 if parse_hms(a) and parse_hms(b):
                     vals.append([a, b])
             vals.sort(key=lambda x: x[0])
-            self._write_day_ranges(day, vals[:8])
+            result["val"] = vals[:8]
             top.destroy()
 
         foot = ttk.Frame(body)
@@ -3747,6 +4578,13 @@ class App:
         except Exception:
             pass
         self.root.wait_window(top)
+        return result["val"]
+
+    def _edit_day_ranges(self, day):
+        cur = parse_ranges_text(self.v_day_ranges[day].get())
+        vals = self._ask_ranges("设置%s的监控时间段" % DAY_NAMES[day], cur)
+        if vals is not None:
+            self._write_day_ranges(day, vals)
 
     def _uniform_time_dialog(self):
         top = tk.Toplevel(self.root)
@@ -3862,6 +4700,67 @@ class App:
         self._log("抓取方式：%s" % ("指定窗口（坐标相对客户区）"
                                     if new == "window" else "屏幕区域（绝对坐标）"))
 
+    def _try_rebind_windows(self):
+        """窗口句柄失效后（程序重启/窗口被重建），按标题+类名自动找回同一个窗口。"""
+        now = time.monotonic()
+        if now - getattr(self, "_rebind_ts", 0.0) < 2.0:
+            return
+        self._rebind_ts = now
+        pending = [r for r in self.rules
+                   if r.get("capture") == "window"
+                   and (r.get("window") or {}).get("auto_rebind", True)]
+        if not pending:
+            return
+        broken = []
+        for r in pending:
+            hwnd = int((r.get("window") or {}).get("hwnd") or 0)
+            if not hwnd or not user32.IsWindow(hwnd):
+                broken.append(r)
+        if not broken:
+            return
+        try:
+            wins = list_top_windows()
+        except Exception:
+            return
+        changed = False
+        for r in broken:
+            win = r.get("window") or {}
+            title = (win.get("title") or "").strip()
+            cls = (win.get("class") or "").strip()
+            if not title and not cls:
+                continue
+            same = [w for w in wins if cls and w[2] == cls]
+            exact = [w for w in same if title and w[1] == title]
+            if len(exact) == 1:
+                cand = exact[0]
+            elif not exact and len(same) == 1:
+                # 标题变了（例如浏览器换了标签页），类名唯一时也能找回
+                cand = same[0]
+            else:
+                continue
+            h, t, c = cand
+            cw, ch = client_size(h)
+            if cw < 2 or ch < 2:
+                continue
+            r["window"] = {"hwnd": int(h), "title": t, "class": c,
+                           "auto_rebind": bool(win.get("auto_rebind", True))}
+            x, y, w, hgt = [int(v) for v in r["rect"]]
+            r["rect"] = [max(0, min(x, cw - 1)), max(0, min(y, ch - 1)),
+                         max(1, min(w, cw)), max(1, min(hgt, ch))]
+            changed = True
+            self._log("🪟 窗口「%s」重新出现，已自动重绑到新句柄 0x%X。" % (t or c, int(h)), "ok")
+        if changed:
+            self.engine.sync(self.rules)
+            self._update_window_label()
+            if self.current is not None and 0 <= self.current < len(self.rules):
+                if self.rules[self.current].get("capture") == "window":
+                    self._loading = True
+                    try:
+                        self._set_rect_vars(*self.rules[self.current]["rect"])
+                    finally:
+                        self._loading = False
+            self._schedule_save()
+
     def _pick_window(self):
         wins = list_top_windows()
         if not wins:
@@ -3897,7 +4796,9 @@ class App:
 
         hwnd, title, cls = wins[chosen["idx"]]
         r = self.rules[self.current]
-        r["window"] = {"hwnd": int(hwnd), "title": title, "class": cls}
+        win = r.setdefault("window", {})
+        win.update({"hwnd": int(hwnd), "title": title, "class": cls})
+        win.setdefault("auto_rebind", True)
         was_screen = r.get("capture") != "window"
         self._loading = True
         try:
@@ -4037,9 +4938,58 @@ class App:
         pt = self._pick_point()
         if not pt:
             return
-        self.v_sx.set(str(pt[0]))
-        self.v_sy.set(str(pt[1]))
+        rx, ry = pt
+        if self.v_crel.get() and self.current is not None:
+            r = self.rules[self.current]
+            if r.get("capture") == "window":
+                o = client_origin(int((r.get("window") or {}).get("hwnd") or 0))
+                if o:
+                    rx, ry = pt[0] - o[0], pt[1] - o[1]
+                    self._log("拾取点 (%d,%d) 已换算为窗口客户区坐标 (%d,%d)。" % (
+                        pt[0], pt[1], rx, ry))
+                else:
+                    self._log("目标窗口不存在，本步骤按绝对坐标保存。", "warn")
+            else:
+                self._log("当前规则不是「指定窗口」抓取，相对坐标无意义；请先切换抓取方式。", "warn")
+        self.v_sx.set(str(rx))
+        self.v_sy.set(str(ry))
         self._add_step()
+
+    def _test_keys(self):
+        combo = self.v_kcombo.get().strip()
+        if not combo:
+            self._log("还没有填写组合键，例如 ctrl+shift+s。", "warn")
+            return
+        try:
+            vks = parse_key_combo(combo)
+        except Exception as e:
+            self._log("组合键无效：%s" % e, "err")
+            return
+        if not messagebox.askyesno(
+                "发送测试按键",
+                "将向当前前台窗口发送真实按键：%s\n请先点一下目标窗口，再回来点“是”。继续？" % combo,
+                parent=self.root):
+            return
+        try:
+            ok = send_keys(combo)
+        except Exception as e:
+            self._log("发送按键失败：%s" % e, "err")
+            return
+        self._log("⌨ 已发送 %s（%d 个键）。" % (combo, len(vks)) if ok else
+                  "⌨ 按键发送被中止。", "ok" if ok else "warn")
+
+    def _do_keys(self, rule):
+        cfg = (rule.get("actions") or {}).get("keys") or {}
+        combo = (cfg.get("combo") or "").strip()
+        if not cfg.get("enabled") or not combo:
+            return
+        if getattr(self, "v_dry", None) is not None and self.v_dry.get():
+            return
+        try:
+            send_keys(combo)
+            self._log("⌨「%s」已发送按键：%s" % (rule.get("name", ""), combo), "ok")
+        except Exception as e:
+            self._log("⌨ 发送按键失败（%s）：%s" % (combo, e), "err")
 
     def _test_sequence(self):
         c = self._current_click()
@@ -4257,12 +5207,21 @@ class App:
         self._apply_form()
         self._log("提示音已设为：%s" % p)
 
+    def _refresh_preview(self):
+        if self.current is None:
+            return
+        rid = self.rules[self.current]["id"]
+        self.engine.sync(self.rules)
+        self.engine.request_sample(rid)
+        self._log("已请求刷新预览（单次采样）。")
+
     def _capture_baseline(self):
         if self.current is None:
             return
         rid = self.rules[self.current]["id"]
         self.engine.sync(self.rules)
         self.engine.set_baseline(rid)
+        self.engine.request_sample(rid)
         self._log("已把当前画面设为「%s」的基准。" % self.rules[self.current]["name"])
 
     # ---------------- 热键 / 日志 ----------------
@@ -4337,6 +5296,12 @@ class App:
             "· 停止点击 / 暂停监控 / F12 都能中止点击序列并停止提示音。\n"
             "· F9 开始/暂停，F12 紧急停止（暂停 + 关弹窗 + 停声音 + 停点击 + 5 秒禁点）。\n"
             "· 点窗口 X 会缩到托盘继续监控；要彻底退出请右键托盘图标 → 退出。\n"
+            "· 「触发动作」里还能发键盘组合键（如 ctrl+s）、弹 Windows 通知。\n"
+            "· 工具栏「演练模式」只检测和记录，不弹窗/不发声/不点击/不发键。\n"
+            "· 「监控计划」页可给当前规则单独设计划；支持日期例外（节假日暂停或强制监控）。\n"
+            "· 「触发历史」页保留最近 200 次触发，可清空；可合并多条规则的弹窗。\n"
+            "· 「选择窗口」后可在点击设置里勾选「坐标相对目标窗口客户区」，窗口移动也能点对位置；\n"
+            "  窗口关闭后再打开，会按标题+类名自动重绑。\n"
             "· 配置自动保存在同目录 config.json。"
         ), parent=self.root)
 
@@ -4359,6 +5324,14 @@ class App:
             self.tray.show_balloon(
                 "Pixel Watch 仍在运行",
                 "窗口已缩到托盘，监控继续。双击托盘图标恢复，右键可暂停或退出。")
+
+    def start_minimized(self):
+        """开机自启时直接进托盘，不弹主窗口。"""
+        try:
+            self.root.withdraw()
+        except Exception:
+            pass
+        self._log("已开机自启，窗口缩在托盘后台运行。双击托盘图标打开界面。")
 
     def show_window(self):
         try:
@@ -4513,6 +5486,8 @@ def main():
     root = tk.Tk()
     app = App(root, cfg_path)
     app._bind_form()
+    if "--minimized" in args and getattr(app, "tray_ok", False):
+        root.after(300, app.start_minimized)
     if "--smoke" in args:
         root.after(2500, app.on_close)
     try:
