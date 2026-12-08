@@ -1538,6 +1538,66 @@ def click_is_active(ck):
     return bool(ck.get("enabled")) and bool(ck.get("steps"))
 
 
+def action_grace_seconds(rule):
+    """告警后到“动作基本结束”的估计时长，用于在动作/弹窗结束后再重设基准。"""
+    a = (rule or {}).get("actions") or {}
+    end = 0.0
+
+    def num(v, default, lo=None, hi=None):
+        try:
+            x = float(v)
+        except Exception:
+            x = float(default)
+        if lo is not None:
+            x = max(lo, x)
+        if hi is not None:
+            x = min(hi, x)
+        return x
+
+    pop = a.get("popup") or {}
+    if pop.get("enabled") and (rule.get("capture") != "window"):
+        dur = num(pop.get("duration_ms"), 2500, 200, 60000) / 1000.0
+        blink = int(num(pop.get("blink"), 0, 0, 10))
+        popup_end = blink * 2 * 0.17 + dur
+        try:
+            rx, ry, rw, rh = [int(v) for v in (rule_screen_rect(rule) or rule.get("rect"))]
+            px, py, pw_, ph = popup_rect_for(rule)
+            overlap = (px < rx + rw and rx < px + pw_ and
+                       py < ry + rh and ry < py + ph)
+        except Exception:
+            overlap = True
+        if overlap:
+            end = max(end, popup_end)
+
+    click = a.get("click") or {}
+    plans = []
+    if click.get("enabled"):
+        plans = [p for p in (click.get("plans") or [])
+                 if isinstance(p, dict) and p.get("enabled")]
+        if not plans and click.get("steps"):
+            plans = [click]
+    total = 0.0
+    for p in plans:
+        steps = [s for s in (p.get("steps") or []) if isinstance(s, dict)]
+        if not steps:
+            continue
+        loop = int(num(p.get("loop"), 1, 1, 999))
+        per = 0.05
+        for st in steps:
+            times = int(num(st.get("times"), 1, 1, 50))
+            per += 0.04 * times + num(st.get("wait_ms"), 200, 0, 600000) / 1000.0
+        total += num(p.get("delay_ms"), 300, 0, 600000) / 1000.0 + per * loop
+    end = max(end, total)
+
+    keys = a.get("keys") or {}
+    if keys.get("enabled") and keys.get("steps"):
+        kt = num(keys.get("delay_ms"), 300, 0, 600000) / 1000.0 + 0.1
+        for st in keys["steps"]:
+            kt += 0.05 + num(st.get("wait_ms"), 200, 0, 600000) / 1000.0
+        end = max(end, kt)
+    return max(0.8, min(300.0, end + 0.6))
+
+
 def click_summary(ck):
     """一行描述点击方案，用于列表和日志。"""
     ck = ck or {}
@@ -1792,6 +1852,8 @@ class Engine:
                     st["alerting"] = False
                     st["pending_since"] = None
                     st["pending_left"] = 0.0
+                    st["rebase_at"] = 0.0
+                    st["rebase_pending"] = False
 
     # ---- 规则 ----
     def sync(self, rules):
@@ -1816,7 +1878,7 @@ class Engine:
                         "pending_since": None, "pending_left": 0.0,
                         "confirm_base": None,
                         "next_due": 0.0, "thumb_ts": 0.0, "sched_on": True,
-                        "enabled": True, "rebase_pending": False,
+                        "enabled": True, "rebase_pending": False, "rebase_at": 0.0,
                         "value": 0.0, "ratio": 0.0, "rgb": (0, 0, 0),
                         "thumb": None, "thumb_w": 0, "thumb_h": 0,
                         "err": "", "ts": 0.0,
@@ -1830,6 +1892,10 @@ class Engine:
     def set_baseline(self, rid):
         with self._lock:
             self._pending_baseline.add(rid)
+            st = self._states.get(rid)
+            if st is not None:
+                st["rebase_at"] = 0.0
+                st["rebase_pending"] = False
 
     def is_armed(self, rid):
         with self._lock:
@@ -1853,16 +1919,18 @@ class Engine:
 
     # ---- 后台循环 ----
     def _run(self):
-        try:
-            self._grabber = ScreenGrab()
-        except Exception as e:
-            self.events.put({"kind": "log", "msg": "抓屏初始化失败：%s" % e})
-            return
-        try:
-            self._win_grabber = WindowGrab()
-        except Exception as e:
-            self._win_grabber = None
-            self.events.put({"kind": "log", "msg": "窗口抓取初始化失败：%s" % e})
+        if self._grabber is None:
+            try:
+                self._grabber = ScreenGrab()
+            except Exception as e:
+                self.events.put({"kind": "log", "msg": "抓屏初始化失败：%s" % e})
+                return
+        if self._win_grabber is None:
+            try:
+                self._win_grabber = WindowGrab()
+            except Exception as e:
+                self._win_grabber = None
+                self.events.put({"kind": "log", "msg": "窗口抓取初始化失败：%s" % e})
         while not self._stop.is_set():
             now = time.monotonic()
             try:
@@ -1882,6 +1950,7 @@ class Engine:
                         st["alerting"] = False
                         st["pending_since"] = None
                         st["pending_left"] = 0.0
+                        st["rebase_at"] = 0.0
                         continue
                     if not st.get("enabled", True):
                         # 重新启用规则：以当前画面为新基准，避免拿停用前的旧基准误报
@@ -1900,6 +1969,16 @@ class Engine:
                         st["next_due"] = now + 0.5
                         st["alerting"] = False
                         continue
+                    ra = st.get("rebase_at") or 0.0
+                    if ra:
+                        if now < ra:
+                            # 告警动作/弹窗还在进行：先不采样，等结束后再取新基准
+                            st["next_due"] = min(now + 0.2, ra)
+                            continue
+                        st["rebase_at"] = 0.0
+                        self._pending_baseline.add(rid)
+                        st["rebase_pending"] = True
+                        st["next_due"] = now
                     # 计划门控：规则可用独立计划，未设置则跟随全局计划
                     sched = (rule.get("schedule")
                              if isinstance(rule.get("schedule"), dict)
@@ -2092,12 +2171,10 @@ class Engine:
                 st["alerting"] = True
                 if (rule.get("rebase_after_alert")
                         and rule.get("compare") == "baseline"):
-                    # 以本次触发时的画面为新基准：同一异常不再重复，
-                    # 之后再出现任何变化都重新判定（仍受冷却限制）。
+                    # 等弹窗/点击/键盘动作基本结束后，再以当时画面为新基准；
+                    # 期间不采样，避免把自己弹窗或点击造成的画面变化当成新告警。
                     # 帧间模式没有“基准画面”概念，此选项不生效。
-                    st["baseline"] = cur
-                    st["armed"] = True
-                    st["rebase_pending"] = True
+                    st["rebase_at"] = now + action_grace_seconds(rule)
                 self.events.put({
                     "kind": "trigger", "rule": json.loads(json.dumps(rule)),
                     "value": value, "ratio": ratio, "rgb": rgb,
@@ -3283,7 +3360,7 @@ class App:
         row = ttk.Frame(f)
         row.grid(row=7, column=0, columnspan=4, sticky="ew", pady=(0, 6))
         self.v_rebase = tk.BooleanVar(value=False)
-        ttk.Checkbutton(row, text="每次告警后以触发画面为新基准（对比基准模式生效；同一异常只提醒一次）",
+        ttk.Checkbutton(row, text="告警动作结束后以当时画面为新基准（仅对比基准模式；同一异常只提醒一次）",
                         variable=self.v_rebase).pack(side="left")
 
         ttk.Separator(f).grid(row=8, column=0, columnspan=4, sticky="ew", pady=8)

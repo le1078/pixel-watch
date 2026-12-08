@@ -23,6 +23,9 @@ class FakeGrabber:
         r, g, b = self.color
         return bytes([b, g, r, 255]) * (w * h)
 
+    def close(self):
+        pass
+
 
 def drain(q):
     out = []
@@ -583,37 +586,90 @@ def main():
     eng6.stop()
     print("25. re-enable refreshes baseline            OK")
 
-    # 26. 告警后自动以触发画面为新基准：同一异常不重复，下次变化再触发
+    # 26. 告警后自动以“动作/弹窗结束后”的画面为新基准
     eng7 = pw.Engine(events)
     g7 = FakeGrabber()
     eng7._grabber = g7
     r7 = pw.new_rule("自动重设基准")
     r7["rect"] = [0, 0, 10, 10]
+    r7["interval_ms"] = 80
     r7["threshold"] = 8.0
     r7["cooldown_s"] = 0.0
     r7["repeat_s"] = 0.0
     r7["rebase_after_alert"] = True
+    r7["actions"]["popup"]["enabled"] = False
+    r7["actions"]["sound"]["enabled"] = False
     eng7.sync([r7])
     rid7 = r7["id"]
-    st7 = eng7._states[rid7]
     eng7._paused = False
-    g7.color = (255, 255, 255)
-    eng7._sample(rid7, eng7._rules[rid7], st7, 100.0)
+    eng7.start()
+    time.sleep(0.35)          # 建立白色基准
     drain(events)
-    g7.color = (0, 0, 0)
-    eng7._sample(rid7, eng7._rules[rid7], st7, 101.0)
-    ev1 = [e.get("kind") for e in drain(events)]
-    assert ev1 == ["trigger"], ev1
-    # 保持同一异常：不重复、也不应报“已恢复”
-    eng7._sample(rid7, eng7._rules[rid7], st7, 102.0)
-    ev2 = [e.get("kind") for e in drain(events)]
-    assert ev2 == [], ev2
-    # 再变成另一幅画面：重新触发
-    g7.color = (90, 10, 10)
-    eng7._sample(rid7, eng7._rules[rid7], st7, 103.0)
-    ev3 = [e.get("kind") for e in drain(events)]
-    assert ev3 == ["trigger"], ev3
+
+    def wait_kind(kind, timeout=3.0):
+        end = time.time() + timeout
+        got = []
+        while time.time() < end:
+            try:
+                ev = events.get_nowait()
+            except queue.Empty:
+                time.sleep(0.03)
+                continue
+            got.append(ev.get("kind"))
+            if ev.get("kind") == kind:
+                return got
+        return got
+
+    try:
+        g7.color = (0, 0, 0)
+        assert "trigger" in wait_kind("trigger", 2.0), "第一次变化没有触发"
+        # 保持同一画面：动作宽限期后取新基准，不应再触发
+        time.sleep(1.2)
+        ev2 = [e.get("kind") for e in drain(events)]
+        assert "trigger" not in ev2, ev2
+        # 再变成另一幅画面：再次触发
+        g7.color = (90, 10, 10)
+        assert "trigger" in wait_kind("trigger", 2.5), "新变化没有再次触发"
+    finally:
+        eng7.stop()
+    assert pw.action_grace_seconds(r7) >= 0.8
     print("26. auto rebase after alert                 OK")
+
+    # 27. 宽限期内不采样，避免把自己的弹窗/动作当成新变化
+    eng8 = pw.Engine(events)
+    g8 = FakeGrabber()
+    eng8._grabber = g8
+    r8 = pw.new_rule("宽限期")
+    r8["rect"] = [0, 0, 10, 10]
+    r8["interval_ms"] = 80
+    r8["threshold"] = 8.0
+    r8["cooldown_s"] = 0.0
+    r8["repeat_s"] = 0.0
+    r8["rebase_after_alert"] = True
+    r8["actions"]["popup"].update(enabled=True, duration_ms=1000, blink=0, area="screen")
+    r8["actions"]["sound"]["enabled"] = False
+    eng8.sync([r8])
+    eng8._paused = False
+    eng8.start()
+    try:
+        time.sleep(0.35)
+        drain(events)
+        g8.color = (0, 0, 0)
+        assert "trigger" in wait_kind("trigger", 2.0)
+        grace = pw.action_grace_seconds(r8)
+        assert grace >= 1.5, grace
+        # 宽限期内换成“弹窗色”：不采样、不触发
+        g8.color = (255, 0, 0)
+        time.sleep(min(0.8, grace - 0.4))
+        assert "trigger" not in [e.get("kind") for e in drain(events)]
+        # 宽限结束取红色为新基准；此时再变蓝才触发
+        time.sleep(grace)
+        assert "trigger" not in [e.get("kind") for e in drain(events)]
+        g8.color = (0, 0, 255)
+        assert "trigger" in wait_kind("trigger", 2.0)
+    finally:
+        eng8.stop()
+    print("27. action grace suppresses own overlay     OK")
 
     eng.stop()
     print("\nENGINE TESTS PASSED")
