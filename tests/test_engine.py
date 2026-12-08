@@ -306,7 +306,7 @@ def main():
         def click_panic(self):
             return False
 
-        def take_click_token(self):
+        def take_click_token(self, count=1):
             return True
 
         def post_event(self, ev):
@@ -317,21 +317,30 @@ def main():
            "steps": [{"x": 10, "y": 20, "button": "left", "double": False,
                       "times": 1, "wait_ms": 0}]}
     orig_origin, orig_send = pw.client_origin, pw.send_click
+    orig_csize = pw.client_size
     sent = []
 
     def fake_origin(hwnd):
         return (1000, 500) if int(hwnd or 0) == 777 else None
 
+    def fake_csize(hwnd):
+        return (800, 600) if int(hwnd or 0) == 777 else (0, 0)
+
     def fake_send(x, y, button, double, times, stop):
         sent.append((x, y, button, bool(double), int(times)))
 
-    pw.client_origin, pw.send_click = fake_origin, fake_send
+    pw.client_origin, pw.send_click, pw.client_size = fake_origin, fake_send, fake_csize
     try:
         pw.ClickSequence(stub, "r1", cfg, relative=True, hwnd=777).run()
         assert sent == [(1010, 520, "left", False, 1)], sent
         pw.ClickSequence(stub, "r1", cfg, relative=True, hwnd=888).run()
         assert sent == [(1010, 520, "left", False, 1)], sent
         assert any(ev.get("reason") == "目标窗口不存在" for ev in stub.events2), stub.events2
+        cfg_out = json.loads(json.dumps(cfg))
+        cfg_out["steps"][0]["x"], cfg_out["steps"][0]["y"] = 900, 700
+        pw.ClickSequence(stub, "r1", cfg_out, relative=True, hwnd=777).run()
+        assert sent == [(1010, 520, "left", False, 1)], sent
+        assert any(ev.get("reason") == "相对坐标超出窗口" for ev in stub.events2), stub.events2
         sent.clear()
         cfg_abs = json.loads(json.dumps(cfg))
         cfg_abs["relative"] = False
@@ -339,6 +348,7 @@ def main():
         assert sent == [(10, 20, "left", False, 1)], sent
     finally:
         pw.client_origin, pw.send_click = orig_origin, orig_send
+        pw.client_size = orig_csize
     print("17. window-relative clicks resolve origin    OK")
 
     # 18. 组合键解析
@@ -354,6 +364,17 @@ def main():
     try:
         pw.parse_key_combo("ctrl++s")
         raise AssertionError("空按键应抛异常")
+    except ValueError:
+        pass
+    for bad in ("f9", "F12", "ctrl+alt+f9", "ctrl+alt+f12"):
+        try:
+            pw.validate_key_combo(bad)
+            raise AssertionError("本程序热键不应允许发送: %s" % bad)
+        except ValueError:
+            pass
+    try:
+        pw.parse_key_combo("中")
+        raise AssertionError("非 ASCII 单键应拒绝")
     except ValueError:
         pass
     print("18. key combo parsing                        OK")
@@ -514,6 +535,53 @@ def main():
     finally:
         pw.grab_rule_frame = orig_grab
     print("23. PNG screenshot encode & save             OK")
+
+    # 24. 暂停时手动“刷新预览一次”应绕过独立计划门控
+    eng5 = pw.Engine(events)
+    once_calls = []
+    eng5._sample = lambda rid, rule, st, now: once_calls.append(rid)
+    r5 = pw.new_rule("单次采样")
+    r5["schedule"] = pw.normalize_schedule({
+        "enabled": True, "days": days,
+        "exceptions": [{"date": today, "mode": "off"}]})
+    eng5.sync([r5])
+    eng5._paused = True
+    eng5.start()
+    time.sleep(0.5)
+    assert not once_calls, "计划外/暂停时不应自动采样"
+    eng5.request_sample(r5["id"])
+    time.sleep(0.6)
+    assert len(once_calls) == 1, once_calls
+    eng5.stop()
+    print("24. manual one-shot bypasses schedule gate   OK")
+
+    # 25. 停用后重新启用：以重新启用时的画面为新基准，不拿旧基准误报
+    eng6 = pw.Engine(events)
+    g6 = FakeGrabber()
+    eng6._grabber = g6
+    r6 = pw.new_rule("重新启用")
+    r6["rect"] = [0, 0, 10, 10]
+    r6["interval_ms"] = 100
+    r6["threshold"] = 8.0
+    r6["cooldown_s"] = 0.0
+    r6["repeat_s"] = 0.0
+    r6["actions"]["popup"]["enabled"] = False
+    r6["actions"]["sound"]["enabled"] = False
+    eng6.sync([r6])
+    eng6._paused = False
+    eng6.start()
+    time.sleep(0.45)
+    r6["enabled"] = False
+    eng6.sync([r6])
+    time.sleep(0.35)
+    g6.color = (0, 0, 0)
+    r6["enabled"] = True
+    eng6.sync([r6])
+    time.sleep(0.8)
+    trig = [e for e in drain(events) if e.get("kind") == "trigger"]
+    assert not trig, "重新启用后不应拿旧基准触发: %r" % trig
+    eng6.stop()
+    print("25. re-enable refreshes baseline            OK")
 
     eng.stop()
     print("\nENGINE TESTS PASSED")

@@ -13,6 +13,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import pixel_watch as pw
 
+pw.set_dpi_aware()  # 与正式程序一致，避免高 DPI 下坐标注入与 Tk 逻辑坐标错位
+
 
 def test_popup():
     root = tk.Tk()
@@ -118,7 +120,7 @@ def _mouse_button(down, button="left"):
              "right": (pw.MOUSEEVENTF_RIGHTDOWN, pw.MOUSEEVENTF_RIGHTUP)}[button]
     inp = pw.INPUT()
     inp.type = pw.INPUT_MOUSE
-    inp.mi = pw.MOUSEINPUT(0, 0, 0, flags[0 if down else 1], 0, 0)
+    inp.u.mi = pw.MOUSEINPUT(0, 0, 0, flags[0 if down else 1], 0, 0)
     pw.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(pw.INPUT))
 
 
@@ -710,6 +712,12 @@ def test_click_limit():
         assert app.take_click_token() is True
         assert app.take_click_token() is True
         assert app.take_click_token() is False, "第 3 次应被限流"
+        # 限流按“真实点击次数”计算：一次点 3 下算 3 次
+        app._click_times = []
+        app._max_cpm = 5
+        assert app.take_click_token(3) is True
+        assert app.take_click_token(3) is False
+        assert app.take_click_token(2) is True
     finally:
         app.on_close()
         shutil.rmtree(tmp, ignore_errors=True)
@@ -920,6 +928,13 @@ def test_window_capture_ui():
         assert r["capture"] == "window"
         shot_data, sw, sh = pw.grab_rule_frame(r)
         assert len(shot_data) == sw * sh * 4, (len(shot_data), sw, sh)
+        # 监测区域大于窗口客户区时，截图按实际可见部分裁剪而不是报错
+        cw, ch = pw.client_size(hwnd)
+        rr = {"rect": [max(0, cw - 20), max(0, ch - 10), 100, 100],
+              "capture": "window", "window": {"hwnd": hwnd}, "name": "clamp"}
+        d2, sw2, sh2 = pw.grab_rule_frame(rr)
+        assert (sw2, sh2) == (min(20, cw), min(10, ch)), (sw2, sh2, cw, ch)
+        assert len(d2) == sw2 * sh2 * 4
 
         app.v_capture.set(pw._combo_label(pw.CAPTURE_OPTS, "screen"))
         app._on_capture_change()
@@ -962,6 +977,13 @@ def test_window_rebind():
         assert any("自动重绑" in line for line in
                    app.log_text.get("1.0", "end").splitlines()), "没有重绑日志"
         print("Z1. 窗口失效 -> 唯一匹配自动重绑                OK")
+
+        # 句柄被复用给别的窗口（类名不符）也要重新找回
+        r["window"] = {"hwnd": int(hwnd), "title": real_title, "class": "WrongClass",
+                       "auto_rebind": True}
+        app._rebind_ts = 0.0
+        app._try_rebind_windows()
+        assert int(r["window"]["hwnd"]) == int(hwnd) and r["window"]["class"] == cls
 
         # 关闭自动重绑后不再改动
         r["window"] = {"hwnd": 0x7FFFFFF0, "title": real_title, "class": cls,
@@ -1129,7 +1151,16 @@ def test_rule_schedule_ui():
         app._on_rule_sched_toggle()
         assert r["schedule"] is None
         assert "跟随全局" in app.lbl_rule_sched.cget("text")
-        print("Z6. 每规则独立计划界面                          OK")
+
+        # 全局日期例外对话框可构建/关闭
+        root.after(250, lambda: [w.destroy() for w in root.winfo_children()
+                                 if isinstance(w, tk.Toplevel)])
+        assert app._exceptions_dialog("全局例外", []) is None
+        root.after(250, lambda: [w.destroy() for w in root.winfo_children()
+                                 if isinstance(w, tk.Toplevel)])
+        app._edit_global_exceptions()
+        root.update()
+        print("Z6. 每规则独立计划 + 全局例外界面               OK")
     finally:
         app.on_close()
         shutil.rmtree(tmp, ignore_errors=True)
@@ -1218,7 +1249,20 @@ def test_click_plans_and_key_steps():
             time.sleep(0.02)
         assert sent == ["f", "ctrl+s"], sent
         assert len(app.keys_tree.get_children()) == 2
-        print("Z7. 多点击方案 + 键盘多步骤                    OK")
+
+        # “立即试运行一次”按钮兼容多方案（曾经会读已删除的顶层 x/y）
+        r["actions"]["click"]["enabled"] = True
+        r["actions"]["click"]["plans"][0]["enabled"] = True
+        app._apply_form = lambda: None
+        app._run_actions = lambda *a, **k: calls.append(("run",))
+        orig_ask = pw.messagebox.askyesno
+        pw.messagebox.askyesno = lambda *a, **k: True
+        try:
+            app._test_rule()
+        finally:
+            pw.messagebox.askyesno = orig_ask
+        assert ("run",) in calls
+        print("Z7. 多点击方案 + 键盘多步骤 + 试运行按钮        OK")
     finally:
         pw.send_click, pw.send_keys = orig_send, orig_keys
         app.on_close()
@@ -1276,6 +1320,56 @@ def test_trigger_screenshot():
         assert r["actions"]["shot"]["enabled"] is True
         assert r["actions"]["shot"]["dir"] == str(shots)
         print("Z8. 触发截图（自定义目录/演练跳过）            OK")
+    finally:
+        app.on_close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_event_races():
+    """旧序列迟到的完成事件不能清掉新序列/新键盘序列。"""
+    tmp = tempfile.mkdtemp()
+    cfg_path = Path(tmp) / "config.json"
+    pw.save_config(cfg_path, pw.default_config())
+    root = tk.Tk()
+    app = pw.App(root, cfg_path)
+
+    class Dummy:
+        def __init__(self, token):
+            self.token = token
+
+        def is_alive(self):
+            return True
+
+    try:
+        app._click_seq = Dummy("new")
+        app._active_click_token = "new"
+        app._active_click_points = [(1, 2)]
+        app._on_seq_done({"token": "old", "rule_id": "x"})
+        assert app._click_seq is not None and app._active_click_token == "new"
+        assert app._active_click_points == [(1, 2)]
+        app._on_seq_done({"token": "new", "rule_id": "x"})
+        assert app._click_seq is None and app._active_click_token is None
+
+        app._key_seq = Dummy("knew")
+        app._on_keys_done({"token": "kold"})
+        assert app._key_seq is not None
+        app._on_keys_done({"token": "knew"})
+        assert app._key_seq is None
+
+        class Seq(Dummy):
+            def __init__(self, token, rid):
+                super().__init__(token)
+                self.rule_id = rid
+                self.stopped = False
+
+            def stop(self):
+                self.stopped = True
+
+        s1, s2 = Seq("a", "r1"), Seq("b", "r2")
+        app._click_seq, app._key_seq = s1, s2
+        app._stop_rule_actions("r1")
+        assert s1.stopped and not s2.stopped
+        print("Z9. 迟到完成事件隔离 / 按规则停止             OK")
     finally:
         app.on_close()
         shutil.rmtree(tmp, ignore_errors=True)
@@ -1557,6 +1651,17 @@ def test_popup_area_and_click_safety():
     rj = pw.popup_rect_for(tiny)
     assert rj[2] >= 40 and rj[3] >= 30, rj
     p["area"] = "screen"
+    # 截图前只关闭覆盖监测区域的穿透弹窗
+    p["area"] = "custom"
+    p["rect"] = [100, 100, 120, 80]
+    app.popups.show(rule, 0.0, 0.0)
+    root.update()
+    assert app.popups.close_through_covering([900, 700, 50, 50]) == 0
+    assert app.popups._windows
+    assert app.popups.close_through_covering([150, 120, 10, 10]) == 1
+    assert not app.popups._windows
+    app.popups.close_all()
+    p["area"] = "screen"
     print("J. 弹窗区域：自定义 / 跟随监测区域 / 全屏       OK")
 
     # O. 界面表单（覆盖范围/坐标）真的作用到弹窗上
@@ -1748,6 +1853,7 @@ if __name__ == "__main__":
     _run(test_confirm_setting)
     _run(test_confirm_e2e)
     _run(test_click_limit)
+    _run(test_event_races)
     _run(test_display_blocker)
     _run(test_window_capture)
     _run(test_window_capture_e2e)
