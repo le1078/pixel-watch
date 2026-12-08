@@ -251,8 +251,8 @@ def send_keys(combo, stop_event=None):
         flags = KEYEVENTF_KEYUP if up else 0
         if vk in KEY_EXTENDED:
             flags |= KEYEVENTF_EXTENDEDKEY
-        inp.ki = KEYBDINPUT(wintypes.WORD(vk), wintypes.WORD(0),
-                            wintypes.DWORD(flags), wintypes.DWORD(0), 0)
+        inp.u.ki = KEYBDINPUT(wintypes.WORD(vk), wintypes.WORD(0),
+                              wintypes.DWORD(flags), wintypes.DWORD(0), 0)
         user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
 
     for vk in vks:
@@ -684,7 +684,7 @@ def send_click(x, y, button="left", double=False, times=1, stop_event=None):
     def send(flags):
         inp = INPUT()
         inp.type = INPUT_MOUSE
-        inp.mi = MOUSEINPUT(ax, ay, 0, base | flags, 0, 0)
+        inp.u.mi = MOUSEINPUT(ax, ay, 0, base | flags, 0, 0)
         user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
 
     def aborted():

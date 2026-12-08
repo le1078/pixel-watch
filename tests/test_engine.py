@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """检测引擎逻辑测试：用假抓屏器精确控制画面变化。"""
+import ctypes
 import json
 import queue
 import sys
@@ -399,6 +400,41 @@ def main():
     assert rb["id"] in sampled, sampled
     eng4.stop()
     print("19. per-rule schedule + date exceptions      OK")
+
+    # 20. SendInput 结构体确实带上了鼠标/键盘字段（防 union 赋值回退）
+    orig_si = pw.user32.SendInput
+    seen = []
+
+    def fake_si(n, ptr, size):
+        raw = ctypes.string_at(ptr, size)
+        inp = pw.INPUT.from_buffer_copy(raw)
+        if inp.type == 0:
+            seen.append(("m", inp.u.mi.dx, inp.u.mi.dy, inp.u.mi.dwFlags))
+        else:
+            seen.append(("k", inp.u.ki.wVk, inp.u.ki.dwFlags))
+        return n
+
+    pw.user32.SendInput = fake_si
+    try:
+        pw.send_click(300, 200, "left", False, 1)
+        assert seen, "没有发送鼠标事件"
+        assert all(s[0] == "m" for s in seen), seen
+        _, _, _, fl = seen[1] if len(seen) > 1 else seen[0]
+        assert fl & pw.MOUSEEVENTF_ABSOLUTE, "缺少 ABSOLUTE 标志: %r" % (seen,)
+        assert fl & pw.MOUSEEVENTF_MOVE, "缺少 MOVE 标志: %r" % (seen,)
+        vx, vy, vw, vh = pw.virtual_rect()
+        ex = int(round((300 - vx) * 65535.0 / (vw - 1)))
+        assert seen[0][1] == ex, (seen[0], ex)
+        seen.clear()
+        pw.send_keys("ctrl+s")
+        assert len(seen) == 4, seen
+        assert all(s[0] == "k" for s in seen), seen
+        assert [s[1] for s in seen] == [0x11, ord("S"), ord("S"), 0x11], seen
+        assert seen[0][2] & pw.KEYEVENTF_KEYUP == 0
+        assert seen[3][2] & pw.KEYEVENTF_KEYUP, seen
+    finally:
+        pw.user32.SendInput = orig_si
+    print("20. SendInput structs carry real fields      OK")
 
     eng.stop()
     print("\nENGINE TESTS PASSED")
