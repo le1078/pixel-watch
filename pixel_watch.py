@@ -3478,7 +3478,7 @@ class App:
                    command=self._pick_shot_dir).pack(side="left")
         ttk.Button(r, text="打开", width=6,
                    command=self._open_shot_dir).pack(side="left", padx=(6, 0))
-        ttk.Label(g5, text="留空则保存到程序目录\\screenshots。文件名：年月日_时分秒_毫秒_规则名.png；"
+        ttk.Label(g5, text="留空则保存到程序目录\\screenshots。文件名：年月日_时分秒_微秒_规则名.png；"
                            "抓取方式为「指定窗口」时保存窗口内区域。目录支持环境变量、~ 和日期格式（如 D:\\shots\\%Y-%m-%d）。"
                            "截图在弹窗出现前完成，保留的是真实变化现场。",
                   foreground="#777", wraplength=630, justify="left").pack(anchor="w", pady=(8, 0))
