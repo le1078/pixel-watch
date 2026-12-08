@@ -1013,6 +1013,7 @@ def new_rule(name="新规则"):
         "cooldown_s": 5.0,
         "repeat_s": 0.0,
         "confirm_s": 0,
+        "rebase_after_alert": False,
         "actions": {
             "popup": {
                 "enabled": True, "color": "#ff1f1f", "text_color": "#ffffff",
@@ -1636,6 +1637,7 @@ def _merge_rule(d, template=None):
     out["rect"] = [int(v) for v in out["rect"]]
     if out.get("capture") not in ("screen", "window"):
         out["capture"] = "screen"
+    out["rebase_after_alert"] = bool(out.get("rebase_after_alert", False))
     win = out.get("window") if isinstance(out.get("window"), dict) else {}
     try:
         wh = int(win.get("hwnd") or 0)
@@ -1814,7 +1816,7 @@ class Engine:
                         "pending_since": None, "pending_left": 0.0,
                         "confirm_base": None,
                         "next_due": 0.0, "thumb_ts": 0.0, "sched_on": True,
-                        "enabled": True,
+                        "enabled": True, "rebase_pending": False,
                         "value": 0.0, "ratio": 0.0, "rgb": (0, 0, 0),
                         "thumb": None, "thumb_w": 0, "thumb_h": 0,
                         "err": "", "ts": 0.0,
@@ -2088,15 +2090,28 @@ class Engine:
             if fire:
                 st["last_fire"] = now
                 st["alerting"] = True
+                if (rule.get("rebase_after_alert")
+                        and rule.get("compare") == "baseline"):
+                    # 以本次触发时的画面为新基准：同一异常不再重复，
+                    # 之后再出现任何变化都重新判定（仍受冷却限制）。
+                    # 帧间模式没有“基准画面”概念，此选项不生效。
+                    st["baseline"] = cur
+                    st["armed"] = True
+                    st["rebase_pending"] = True
                 self.events.put({
                     "kind": "trigger", "rule": json.loads(json.dumps(rule)),
                     "value": value, "ratio": ratio, "rgb": rgb,
                 })
         else:
             if st["alerting"]:
-                self.events.put({"kind": "recover", "rule": json.loads(json.dumps(rule))})
+                # 自动重设基准后同一画面变回“正常”，不再报“已恢复”，
+                # 否则会误以为异常真的消失了。
+                if not st.get("rebase_pending"):
+                    self.events.put({"kind": "recover",
+                                     "rule": json.loads(json.dumps(rule))})
             st["alerting"] = False
             st["armed"] = True
+            st["rebase_pending"] = False
 
     @staticmethod
     def _mean_rgb(data):
@@ -3111,7 +3126,7 @@ class App:
         cols = ("on", "name", "rect", "acts", "status")
         self.tree = ttk.Treeview(left, columns=cols, show="headings", selectmode="browse")
         heads = {"on": "启用", "name": "规则名称", "rect": "监测区域", "acts": "触发动作", "status": "状态"}
-        widths = {"on": 44, "name": 96, "rect": 148, "acts": 148, "status": 58}
+        widths = {"on": 44, "name": 88, "rect": 126, "acts": 190, "status": 58}
         for c in cols:
             self.tree.heading(c, text=heads[c])
             self.tree.column(c, width=widths[c], minwidth=30,
@@ -3136,15 +3151,18 @@ class App:
         self.notebook.pack(fill="both", expand=True)
 
         self.tab_mon = ttk.Frame(self.notebook, padding=10)
+        self.tab_alert = ttk.Frame(self.notebook, padding=10)
         self.tab_act = ttk.Frame(self.notebook, padding=10)
         self.tab_sched = ttk.Frame(self.notebook, padding=10)
         self.tab_hist = ttk.Frame(self.notebook, padding=10)
         self.notebook.add(self.tab_mon, text="  监测设置  ")
+        self.notebook.add(self.tab_alert, text="  触发提示  ")
         self.notebook.add(self.tab_act, text="  触发动作  ")
         self.notebook.add(self.tab_sched, text="  监控计划  ")
         self.notebook.add(self.tab_hist, text="  触发历史  ")
 
         self._build_tab_monitor(self.tab_mon)
+        self._build_tab_alerts(self.tab_alert)
         self._build_tab_actions(self.tab_act)
         self._build_tab_schedule(self.tab_sched)
         self._build_tab_history(self.tab_hist)
@@ -3208,7 +3226,7 @@ class App:
         ttk.Button(row, text="选择窗口…", command=self._pick_window).pack(side="left", padx=(6, 10))
         self.v_winrebind = tk.BooleanVar(value=True)
         ttk.Checkbutton(row, text="失效自动重绑", variable=self.v_winrebind).pack(side="left")
-        ttk.Label(row, text="（坐标相对客户区）", foreground="#777").pack(side="left", padx=(8, 0))
+        ttk.Label(row, text="客户区坐标", foreground="#777").pack(side="left", padx=(8, 0))
 
         row = ttk.Frame(f)
         row.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(0, 8))
@@ -3262,17 +3280,24 @@ class App:
         ttk.Label(row, text="分钟后才告警（0 = 立即；期间恢复则取消本次告警）",
                   foreground="#555").pack(side="left")
 
-        ttk.Separator(f).grid(row=7, column=0, columnspan=4, sticky="ew", pady=8)
+        row = ttk.Frame(f)
+        row.grid(row=7, column=0, columnspan=4, sticky="ew", pady=(0, 6))
+        self.v_rebase = tk.BooleanVar(value=False)
+        ttk.Checkbutton(row, text="每次告警后以触发画面为新基准（对比基准模式生效；同一异常只提醒一次）",
+                        variable=self.v_rebase).pack(side="left")
+
+        ttk.Separator(f).grid(row=8, column=0, columnspan=4, sticky="ew", pady=8)
 
         prev = ttk.Frame(f)
-        prev.grid(row=8, column=0, columnspan=4, sticky="ew")
+        prev.grid(row=9, column=0, columnspan=4, sticky="ew")
 
         self.preview = tk.Canvas(prev, width=330, height=190, bg="#101010",
                                  highlightthickness=1, highlightbackground="#333")
         self.preview.pack(side="left")
         info = ttk.Frame(prev)
         info.pack(side="left", fill="both", expand=True, padx=14)
-        self.lbl_stat = ttk.Label(info, text="尚未采样", font=("Microsoft YaHei UI", 12, "bold"))
+        self.lbl_stat = ttk.Label(info, text="尚未采样", font=("Microsoft YaHei UI", 12, "bold"),
+                                  wraplength=330, justify="left")
         self.lbl_stat.pack(anchor="w", pady=(4, 2))
         self.lbl_stat2 = ttk.Label(info, text="", foreground="#555")
         self.lbl_stat2.pack(anchor="w")
@@ -3337,7 +3362,7 @@ class App:
                 continue
             self._bind_wheel_all(child, handler)
 
-    def _build_tab_actions(self, f):
+    def _build_tab_alerts(self, f):
         f = self._scrollable(f)
         f.columnconfigure(0, weight=1)
 
@@ -3396,9 +3421,10 @@ class App:
         self.v_ph = tk.StringVar()
         self._pop_entries.append(ttk.Entry(r, textvariable=self.v_ph, width=6))
         self._pop_entries[-1].pack(side="left", padx=(3, 0))
-        ttk.Button(r, text="框选…", width=6, command=self._pick_popup_rect).pack(side="left", padx=(8, 0))
-        ttk.Button(r, text="预览", width=5, command=self._preview_popup).pack(side="left", padx=(4, 0))
-        ttk.Label(r, text="（自定义时生效）", foreground="#777").pack(side="left", padx=6)
+        r = ttk.Frame(g1)
+        r.pack(fill="x", pady=(4, 0))
+        ttk.Button(r, text="框选弹窗区域…", command=self._pick_popup_rect).pack(side="left")
+        ttk.Button(r, text="预览弹窗", width=9, command=self._preview_popup).pack(side="left", padx=(6, 0))
 
         r = ttk.Frame(g1)
         r.pack(fill="x", pady=(8, 0))
@@ -3422,15 +3448,50 @@ class App:
         self.v_snd_rep = tk.StringVar()
         ttk.Spinbox(r, from_=1, to=20, width=4,
                     textvariable=self.v_snd_rep).pack(side="left")
-        ttk.Label(r, text="次").pack(side="left", padx=(2, 16))
+        ttk.Label(r, text="次").pack(side="left", padx=(2, 0))
+
+        r = ttk.Frame(g2)
+        r.pack(fill="x", pady=(6, 0))
         ttk.Button(r, text="选择 WAV…", command=self._pick_wav).pack(side="left")
         ttk.Button(r, text="试听", width=5, command=self._test_sound).pack(side="left", padx=(6, 0))
-        self.lbl_wav = ttk.Label(r, text="（未选择）", foreground="#777", width=26)
-        self.lbl_wav.pack(side="left", padx=8)
+        self.lbl_wav = ttk.Label(r, text="（未选择）", foreground="#777")
+        self.lbl_wav.pack(side="left", padx=8, fill="x", expand=True)
+
+        gnotify = ttk.LabelFrame(f, text=" Windows 通知 ", padding=10)
+        gnotify.grid(row=2, column=0, sticky="ew", pady=(10, 0))
+        self.v_notify = tk.BooleanVar(value=False)
+        ttk.Checkbutton(gnotify, text="触发时在右下角显示托盘气泡（不抢焦点）",
+                        variable=self.v_notify).pack(anchor="w")
+
+        g5 = ttk.LabelFrame(f, text=" 触发截图（保留现场） ", padding=10)
+        g5.grid(row=3, column=0, sticky="ew", pady=(10, 0))
+        r = ttk.Frame(g5)
+        r.pack(fill="x")
+        self.v_shot = tk.BooleanVar(value=False)
+        ttk.Checkbutton(r, text="触发告警时自动截图监测区域",
+                        variable=self.v_shot).pack(side="left")
+        ttk.Label(r, text="保存到").pack(side="left", padx=(16, 4))
+        self.v_shot_dir = tk.StringVar()
+        ttk.Entry(r, textvariable=self.v_shot_dir, width=12).pack(
+            side="left", fill="x", expand=True, padx=(0, 6))
+        ttk.Button(r, text="浏览…", width=6,
+                   command=self._pick_shot_dir).pack(side="left")
+        ttk.Button(r, text="打开", width=6,
+                   command=self._open_shot_dir).pack(side="left", padx=(6, 0))
+        ttk.Label(g5, text="留空则保存到程序目录\\screenshots。文件名：年月日_时分秒_毫秒_规则名.png；"
+                           "抓取方式为「指定窗口」时保存窗口内区域。目录支持环境变量、~ 和日期格式（如 D:\\shots\\%Y-%m-%d）。"
+                           "截图在弹窗出现前完成，保留的是真实变化现场。",
+                  foreground="#777", wraplength=630, justify="left").pack(anchor="w", pady=(8, 0))
+        if getattr(self, "_actions_wheel", None):
+            self._bind_wheel_all(f, self._actions_wheel)
+
+    def _build_tab_actions(self, f):
+        f = self._scrollable(f)
+        f.columnconfigure(0, weight=1)
 
         # 点击
         g3 = ttk.LabelFrame(f, text=" 自动点击（多步骤序列） ", padding=10)
-        g3.grid(row=2, column=0, sticky="ew", pady=(10, 0))
+        g3.grid(row=0, column=0, sticky="ew", pady=(10, 0))
 
         # 点击方案列表（按顺序执行所有已启用方案）
         pf = ttk.Frame(g3)
@@ -3443,27 +3504,21 @@ class App:
                                      ("n", "步骤", 50, "center"),
                                      ("loop", "循环", 50, "center")):
             self.click_plans_tree.heading(col, text=head)
-            self.click_plans_tree.column(col, width=w, anchor=anchor,
-                                         stretch=(col == "name"))
-        self.click_plans_tree.pack(side="left", fill="x", expand=True)
+            self.click_plans_tree.column(col, width=w, anchor=anchor, stretch=False)
+        self.click_plans_tree.pack(side="left", fill="both", expand=True)
         pvsb = ttk.Scrollbar(pf, orient="vertical", command=self.click_plans_tree.yview)
         self.click_plans_tree.configure(yscrollcommand=pvsb.set)
-        pvsb.pack(side="left", fill="y")
+        pvsb.pack(side="right", fill="y")
         self.click_plans_tree.bind("<<TreeviewSelect>>", self._on_plan_select)
-        pfb = ttk.Frame(pf)
-        pfb.pack(side="left", fill="y", padx=(6, 0))
-        ttk.Button(pfb, text="＋ 新增", width=7,
-                   command=self._add_plan).pack(fill="x")
-        ttk.Button(pfb, text="复制", width=7,
-                   command=self._copy_plan).pack(fill="x", pady=(2, 0))
-        ttk.Button(pfb, text="删除", width=7,
-                   command=self._del_plan).pack(fill="x", pady=(2, 0))
-        pfb2 = ttk.Frame(pf)
-        pfb2.pack(side="left", fill="y", padx=(4, 0))
-        ttk.Button(pfb2, text="↑", width=3,
-                   command=lambda: self._move_plan(-1)).pack()
-        ttk.Button(pfb2, text="↓", width=3,
-                   command=lambda: self._move_plan(1)).pack(pady=(2, 0))
+        pfb = ttk.Frame(g3)
+        pfb.pack(fill="x", pady=(4, 0))
+        ttk.Button(pfb, text="＋ 新增方案", command=self._add_plan).pack(side="left")
+        ttk.Button(pfb, text="复制", width=6, command=self._copy_plan).pack(side="left", padx=(6, 0))
+        ttk.Button(pfb, text="删除", width=6, command=self._del_plan).pack(side="left", padx=(6, 0))
+        ttk.Button(pfb, text="↑", width=3,
+                   command=lambda: self._move_plan(-1)).pack(side="left", padx=(10, 0))
+        ttk.Button(pfb, text="↓", width=3,
+                   command=lambda: self._move_plan(1)).pack(side="left", padx=(2, 0))
 
         r = ttk.Frame(g3)
         r.pack(fill="x")
@@ -3471,17 +3526,20 @@ class App:
         ttk.Checkbutton(r, text="启用本方案", variable=self.v_click).pack(side="left")
         ttk.Label(r, text="方案名称").pack(side="left", padx=(14, 4))
         self.v_cname = tk.StringVar()
-        ttk.Entry(r, textvariable=self.v_cname, width=14).pack(side="left")
+        ttk.Entry(r, textvariable=self.v_cname, width=16).pack(side="left")
         ttk.Label(r, text="触发后延迟").pack(side="left", padx=(14, 4))
         self.v_cdelay = tk.StringVar()
         ttk.Spinbox(r, from_=0, to=600000, increment=50, width=6,
                     textvariable=self.v_cdelay).pack(side="left")
-        ttk.Label(r, text="ms").pack(side="left", padx=(2, 16))
+        ttk.Label(r, text="ms").pack(side="left", padx=(2, 0))
+
+        r = ttk.Frame(g3)
+        r.pack(fill="x", pady=(4, 0))
         ttk.Label(r, text="整体循环").pack(side="left")
         self.v_cloop = tk.StringVar()
         ttk.Spinbox(r, from_=1, to=999, width=5,
                     textvariable=self.v_cloop).pack(side="left", padx=(4, 2))
-        ttk.Label(r, text="轮").pack(side="left", padx=(0, 16))
+        ttk.Label(r, text="轮").pack(side="left", padx=(0, 18))
         self.v_silent = tk.BooleanVar(value=True)
         ttk.Checkbutton(r, text="全部点完后把鼠标移回原位",
                         variable=self.v_silent).pack(side="left")
@@ -3504,7 +3562,7 @@ class App:
                                        show="headings", height=4, selectmode="browse")
         for col, head, w, anchor in (("i", "#", 34, "center"), ("pt", "坐标", 130, "w"),
                                      ("btn", "按键", 70, "center"), ("n", "次数", 50, "center"),
-                                     ("w", "后等待(ms)", 92, "center")):
+                                     ("w", "等待ms", 100, "center")):
             self.steps_tree.heading(col, text=head)
             self.steps_tree.column(col, width=w, anchor=anchor,
                                    stretch=(col == "pt"))
@@ -3543,22 +3601,25 @@ class App:
         r.pack(fill="x")
         ttk.Button(r, text="＋ 添加步骤", command=self._add_step).pack(side="left")
         ttk.Button(r, text="应用到选中", command=self._update_step).pack(side="left", padx=6)
-        ttk.Button(r, text="删除", width=6, command=self._del_step).pack(side="left")
+        ttk.Button(r, text="删除", width=5, command=self._del_step).pack(side="left")
         ttk.Button(r, text="↑", width=3, command=lambda: self._move_step(-1)).pack(side="left", padx=(6, 0))
         ttk.Button(r, text="↓", width=3, command=lambda: self._move_step(1)).pack(side="left", padx=(2, 0))
-        ttk.Separator(r, orient="vertical").pack(side="left", fill="y", padx=10)
+        ttk.Separator(r, orient="vertical").pack(side="left", fill="y", padx=8)
         ttk.Button(r, text="拾取坐标并添加…", command=self._pick_point_add).pack(side="left")
-        ttk.Button(r, text="试跑整段序列", command=self._test_sequence).pack(side="left", padx=(6, 0))
-        ttk.Button(r, text="停止点击", width=8, command=self._stop_clicks).pack(side="left", padx=(6, 0))
+
+        r = ttk.Frame(g3)
+        r.pack(fill="x", pady=(4, 0))
+        ttk.Button(r, text="试跑当前方案", command=self._test_sequence).pack(side="left")
+        ttk.Button(r, text="停止点击/按键", width=13, command=self._stop_clicks).pack(side="left", padx=(6, 0))
         ttk.Label(g3, text="可以建多个具名方案（新增/复制默认不启用）：勾选「启用本方案」的方案会按列表从上到下依次执行；"
                            "每个方案内部按步骤顺序点击，「次数」是本步点几下，「后等待」是这一步做完后隔多久做下一步，"
                            "「整体循环」把该方案重复多次。每 60 秒最多 30 次点击，超限自动中止。\n"
                            "勾选「坐标相对目标窗口客户区」后，该方案步骤坐标以窗口客户区左上角为原点，窗口移动也会点对位置"
                            "（需抓取方式为「指定窗口」）；「拾取坐标并添加」会自动换算。",
-                  foreground="#777", wraplength=660, justify="left").pack(anchor="w", pady=(8, 0))
+                  foreground="#777", wraplength=630, justify="left").pack(anchor="w", pady=(8, 0))
 
         g4 = ttk.LabelFrame(f, text=" 键盘动作（多步骤组合键） ", padding=10)
-        g4.grid(row=3, column=0, sticky="ew", pady=(10, 0))
+        g4.grid(row=1, column=0, sticky="ew", pady=(10, 0))
         r = ttk.Frame(g4)
         r.pack(fill="x")
         self.v_keys = tk.BooleanVar(value=False)
@@ -3608,40 +3669,15 @@ class App:
         ttk.Button(r, text="试跑整段按键", command=self._test_key_steps).pack(side="left", padx=(6, 0))
         ttk.Button(r, text="停止点击", width=8, command=self._stop_clicks).pack(side="left", padx=(6, 0))
 
-        r = ttk.Frame(g4)
-        r.pack(fill="x", pady=(8, 0))
-        self.v_notify = tk.BooleanVar(value=False)
-        ttk.Checkbutton(r, text="同时显示 Windows 通知（右下角托盘气泡）",
-                        variable=self.v_notify).pack(side="left")
         ttk.Label(g4, text="单个按键直接写名字，例如 f、f5、enter、space；组合键用 + 连接，例如 ctrl+shift+s、ctrl+enter。"
                            "支持 ctrl / shift / alt / win、字母数字、F1–F12、Enter / Esc / Tab / Space / "
                            "方向键 / Home / End / PageUp / PageDown 等。多个步骤按顺序发送，每步可设后等待。",
-                  foreground="#777", wraplength=680, justify="left").pack(
+                  foreground="#777", wraplength=630, justify="left").pack(
             anchor="w", pady=(8, 0))
 
-        g5 = ttk.LabelFrame(f, text=" 触发截图（保留现场） ", padding=10)
-        g5.grid(row=4, column=0, sticky="ew", pady=(10, 0))
-        r = ttk.Frame(g5)
-        r.pack(fill="x")
-        self.v_shot = tk.BooleanVar(value=False)
-        ttk.Checkbutton(r, text="触发告警时自动截图监测区域",
-                        variable=self.v_shot).pack(side="left")
-        ttk.Label(r, text="保存到").pack(side="left", padx=(16, 4))
-        self.v_shot_dir = tk.StringVar()
-        ttk.Entry(r, textvariable=self.v_shot_dir).pack(
-            side="left", fill="x", expand=True, padx=(0, 6))
-        ttk.Button(r, text="浏览…", width=7,
-                   command=self._pick_shot_dir).pack(side="left")
-        ttk.Button(r, text="打开文件夹", width=10,
-                   command=self._open_shot_dir).pack(side="left", padx=(6, 0))
-        ttk.Label(g5, text="留空则保存到程序目录\\screenshots。文件名：年月日_时分秒_毫秒_规则名.png；"
-                           "抓取方式为「指定窗口」时保存窗口内区域。目录支持环境变量、~ 和日期格式（如 D:\\shots\\%Y-%m-%d）。"
-                           "截图在弹窗出现前完成，保留的是真实变化现场。",
-                  foreground="#777", wraplength=680, justify="left").pack(anchor="w", pady=(8, 0))
         if getattr(self, "_actions_wheel", None):
             self._bind_wheel_all(f, self._actions_wheel)
 
-    # ---------------- 规则与表单 ----------------
     def _load_form(self):
         # 切换规则时取消上一个规则尚未落盘的防抖保存，避免写错对象
         if self._apply_job:
@@ -3683,6 +3719,7 @@ class App:
             self.v_cool.set(str(r["cooldown_s"]))
             self.v_repeat.set(str(r["repeat_s"]))
             self.v_confirm.set("%g" % (max(0.0, float(r.get("confirm_s", 0) or 0)) / 60.0))
+            self.v_rebase.set(bool(r.get("rebase_after_alert", False)))
             self.v_cpm.set(str((self.cfg.get("settings") or {}).get("max_clicks_per_min", 30)))
 
             p = a["popup"]
@@ -3742,6 +3779,7 @@ class App:
     def _form_vars(self):
         names = ["v_name", "v_enabled", "v_x", "v_y", "v_w", "v_h", "v_interval",
                  "v_compare", "v_metric", "v_thresh", "v_tol", "v_cool", "v_repeat", "v_confirm",
+                 "v_rebase",
                  "v_capture", "v_winrebind",
                  "v_cpm",
                  "v_pop", "v_pop_color", "v_pop_dur", "v_pop_blink", "v_pop_alpha",
@@ -3819,6 +3857,7 @@ class App:
             r["cooldown_s"] = max(0.0, _num(self.v_cool, 5.0))
             r["repeat_s"] = max(0.0, _num(self.v_repeat, 0.0))
             r["confirm_s"] = max(0, min(86400, int(round(_num(self.v_confirm, 0.0) * 60))))
+            r["rebase_after_alert"] = bool(self.v_rebase.get())
             cpm = max(1, min(600, int(_num(self.v_cpm, 30))))
             self._max_cpm = cpm
             self.cfg.setdefault("settings", {})["max_clicks_per_min"] = cpm
@@ -4724,7 +4763,7 @@ class App:
             self.lbl_stat3.configure(text="")
             return
         if self.engine.paused:
-            t1 = "状态：已暂停（未抓屏，可点“刷新预览一次”）"
+            t1 = "状态：已暂停（未抓屏）"
         elif st.get("err"):
             t1 = "⚠ " + st["err"]
         elif st.get("pending"):

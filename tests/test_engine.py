@@ -583,6 +583,38 @@ def main():
     eng6.stop()
     print("25. re-enable refreshes baseline            OK")
 
+    # 26. 告警后自动以触发画面为新基准：同一异常不重复，下次变化再触发
+    eng7 = pw.Engine(events)
+    g7 = FakeGrabber()
+    eng7._grabber = g7
+    r7 = pw.new_rule("自动重设基准")
+    r7["rect"] = [0, 0, 10, 10]
+    r7["threshold"] = 8.0
+    r7["cooldown_s"] = 0.0
+    r7["repeat_s"] = 0.0
+    r7["rebase_after_alert"] = True
+    eng7.sync([r7])
+    rid7 = r7["id"]
+    st7 = eng7._states[rid7]
+    eng7._paused = False
+    g7.color = (255, 255, 255)
+    eng7._sample(rid7, eng7._rules[rid7], st7, 100.0)
+    drain(events)
+    g7.color = (0, 0, 0)
+    eng7._sample(rid7, eng7._rules[rid7], st7, 101.0)
+    ev1 = [e.get("kind") for e in drain(events)]
+    assert ev1 == ["trigger"], ev1
+    # 保持同一异常：不重复、也不应报“已恢复”
+    eng7._sample(rid7, eng7._rules[rid7], st7, 102.0)
+    ev2 = [e.get("kind") for e in drain(events)]
+    assert ev2 == [], ev2
+    # 再变成另一幅画面：重新触发
+    g7.color = (90, 10, 10)
+    eng7._sample(rid7, eng7._rules[rid7], st7, 103.0)
+    ev3 = [e.get("kind") for e in drain(events)]
+    assert ev3 == ["trigger"], ev3
+    print("26. auto rebase after alert                 OK")
+
     eng.stop()
     print("\nENGINE TESTS PASSED")
 

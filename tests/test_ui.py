@@ -1375,6 +1375,45 @@ def test_event_races():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_tabs_and_rebase():
+    """提示/动作分栏正确，告警后自动重设基准选项可保存。"""
+    tmp = tempfile.mkdtemp()
+    cfg_path = Path(tmp) / "config.json"
+    pw.save_config(cfg_path, pw.default_config())
+    root = tk.Tk()
+    app = pw.App(root, cfg_path)
+
+    def inside(w, tab):
+        while w is not None:
+            if w == tab:
+                return True
+            w = getattr(w, "master", None)
+        return False
+
+    try:
+        texts = [app.notebook.tab(i, "text").strip() for i in range(5)]
+        assert texts == ["监测设置", "触发提示", "触发动作", "监控计划", "触发历史"], texts
+        assert inside(app.sw_color, app.tab_alert)
+        assert inside(app._pop_entries[0], app.tab_alert)
+        assert inside(app.steps_tree, app.tab_act)
+        assert inside(app.keys_tree, app.tab_act)
+        assert not inside(app.steps_tree, app.tab_alert)
+
+        r = app.rules[app.current]
+        app.v_rebase.set(True)
+        app._apply_form()
+        assert r["rebase_after_alert"] is True
+        app._load_form()
+        assert app.v_rebase.get() is True
+        app.v_rebase.set(False)
+        app._apply_form()
+        assert r["rebase_after_alert"] is False
+        print("Z10. 触发提示/触发动作分栏 + 自动重设基准        OK")
+    finally:
+        app.on_close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_stop_actions():
     """试跑可随时停止；暂停监控/F9/紧急停止都会停掉点击与声音。"""
     tmp = tempfile.mkdtemp()
@@ -1864,6 +1903,7 @@ if __name__ == "__main__":
     _run(test_rule_schedule_ui)
     _run(test_click_plans_and_key_steps)
     _run(test_trigger_screenshot)
+    _run(test_tabs_and_rebase)
     _run(test_stop_actions)
     _run(test_preview_and_pickers)
     _run(test_full_linkage)
