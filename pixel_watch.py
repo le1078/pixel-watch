@@ -1234,51 +1234,163 @@ def normalize_notify(n):
 
 
 def normalize_keys(k):
-    """键盘动作配置。"""
+    """键盘动作配置：可以是一串组合键步骤，每步可设后等待。"""
     if not isinstance(k, dict):
         k = {}
     try:
         delay = max(0, min(600000, int(k.get("delay_ms", 300))))
     except Exception:
         delay = 300
-    return {"enabled": bool(k.get("enabled", False)), "delay_ms": delay,
-            "combo": str(k.get("combo") or "").strip()[:120]}
+    raw = k.get("steps")
+    steps = []
+    if isinstance(raw, list):
+        for s in raw:
+            if not isinstance(s, dict):
+                continue
+            combo = str(s.get("combo") or "").strip()[:120]
+            if not combo:
+                continue
+            try:
+                wait = max(0, min(600000, int(s.get("wait_ms", 200))))
+            except Exception:
+                wait = 200
+            steps.append({"combo": combo, "wait_ms": wait})
+    if not steps:
+        combo = str(k.get("combo") or "").strip()[:120]
+        if combo:
+            steps = [{"combo": combo, "wait_ms": 200}]
+    steps = steps[:20]
+    k["steps"] = steps
+    k["enabled"] = bool(k.get("enabled", False))
+    k["delay_ms"] = delay
+    k["combo"] = steps[0]["combo"] if steps else ""
+    return k
 
 
-def normalize_click(ck, default_wait=200):
-    """规范化点击配置；兼容旧版单点结构（x/y/button/double/times）。"""
-    if not isinstance(ck, dict):
-        ck = {}
+def normalize_click_plan(p, default_wait=200):
+    """单个点击方案（具名、可独立启用、按列表顺序执行）。"""
+    if not isinstance(p, dict):
+        p = {}
     try:
-        base_wait = int(ck.get("interval_ms", default_wait) or default_wait)
+        base_wait = int(p.get("interval_ms", default_wait) or default_wait)
     except Exception:
         base_wait = default_wait
-    steps = ck.get("steps")
+    steps = p.get("steps")
     if isinstance(steps, list) and steps:
         out = [normalize_step(s, base_wait) for s in steps if isinstance(s, dict)]
     else:
         legacy = {
-            "x": ck.get("x", 0), "y": ck.get("y", 0),
-            "button": ck.get("button", "left"),
-            "double": ck.get("double", False),
-            "times": ck.get("times", 1), "wait_ms": base_wait,
+            "x": p.get("x", 0), "y": p.get("y", 0),
+            "button": p.get("button", "left"),
+            "double": p.get("double", False),
+            "times": p.get("times", 1), "wait_ms": base_wait,
         }
         out = [normalize_step(legacy, base_wait)]
-    ck["steps"] = out or [normalize_step({}, base_wait)]
+    plan = {
+        "id": str(p.get("id") or ("ck-" + uuid.uuid4().hex[:8]))[:40],
+        "name": str(p.get("name") or "点击方案").strip()[:40] or "点击方案",
+        "enabled": bool(p.get("enabled", True)),
+        "steps": out or [normalize_step({}, base_wait)],
+    }
+    try:
+        plan["loop"] = max(1, min(999, int(p.get("loop", 1))))
+    except Exception:
+        plan["loop"] = 1
+    try:
+        plan["delay_ms"] = max(0, min(600000, int(p.get("delay_ms", 300))))
+    except Exception:
+        plan["delay_ms"] = 300
+    plan["silent"] = bool(p.get("silent", True))
+    plan["relative"] = bool(p.get("relative", False))
+    for k in ("x", "y", "button", "double", "times", "interval_ms"):
+        plan.pop(k, None)
+    return plan
+
+
+def normalize_click(ck, default_wait=200):
+    """规范化点击配置：支持多个具名方案，兼容旧版单方案/单点结构。"""
+    if not isinstance(ck, dict):
+        ck = {}
+    raw = ck.get("plans")
+    plans = []
+    if isinstance(raw, list) and raw:
+        plans = [normalize_click_plan(p, default_wait)
+                 for p in raw if isinstance(p, dict)]
+    if not plans:
+        legacy = {k: ck.get(k) for k in
+                  ("id", "name", "x", "y", "button", "double", "times",
+                   "steps", "loop", "delay_ms", "silent", "relative", "enabled")}
+        legacy.setdefault("name", "方案 1")
+        if not legacy.get("name"):
+            legacy["name"] = "方案 1"
+        if not legacy.get("id"):
+            legacy.pop("id", None)
+        legacy.setdefault("enabled", True)
+        plans = [normalize_click_plan(legacy, default_wait)]
+    seen = set()
+    for i, p in enumerate(plans):
+        while p["id"] in seen:
+            p["id"] = "%s-%d" % (p["id"][:34], i)
+        seen.add(p["id"])
+        if not p["name"].strip():
+            p["name"] = "方案 %d" % (i + 1)
+    # 兼容旧代码直接改顶层字段（如 enabled / steps / loop）的写法
+    p0 = plans[0]
+    if len(plans) == 1 and "enabled" in ck:
+        p0["enabled"] = bool(ck.get("enabled"))
+    for k in ("loop", "delay_ms", "silent", "relative"):
+        if k in ck and ck.get(k) != p0.get(k):
+            try:
+                if k == "loop":
+                    p0["loop"] = max(1, min(999, int(ck.get(k))))
+                elif k == "delay_ms":
+                    p0["delay_ms"] = max(0, min(600000, int(ck.get(k))))
+                else:
+                    p0[k] = bool(ck.get(k))
+            except Exception:
+                pass
+    raw_steps = ck.get("steps")
+    if isinstance(raw_steps, list) and raw_steps and raw_steps is not p0["steps"]:
+        try:
+            base_wait = int(ck.get("interval_ms", default_wait) or default_wait)
+        except Exception:
+            base_wait = default_wait
+        norm_steps = [normalize_step(s, base_wait) for s in raw_steps
+                      if isinstance(s, dict)]
+        if norm_steps and norm_steps != p0["steps"]:
+            p0["steps"] = norm_steps
+    ck["plans"] = plans
+    for k in ("steps", "loop", "delay_ms", "silent", "relative"):
+        ck[k] = p0[k]
+    ck["enabled"] = any(p["enabled"] for p in plans)
     for k in ("x", "y", "button", "double", "times", "interval_ms"):
         ck.pop(k, None)
-    try:
-        ck["loop"] = max(1, min(999, int(ck.get("loop", 1))))
-    except Exception:
-        ck["loop"] = 1
-    try:
-        ck["delay_ms"] = max(0, min(600000, int(ck.get("delay_ms", 300))))
-    except Exception:
-        ck["delay_ms"] = 300
-    ck["silent"] = bool(ck.get("silent", True))
-    ck["relative"] = bool(ck.get("relative", False))
-    ck["enabled"] = bool(ck.get("enabled", False))
     return ck
+
+
+def enabled_click_plans(ck):
+    """触发时要执行的所有方案（按配置顺序）。"""
+    return [p for p in ((ck or {}).get("plans") or [])
+            if isinstance(p, dict) and p.get("enabled") and p.get("steps")]
+
+
+def click_summary(ck):
+    """一行描述点击方案，用于列表和日志。"""
+    ck = ck or {}
+    plans = [p for p in (ck.get("plans") or []) if isinstance(p, dict)]
+    active = [p for p in plans if p.get("enabled") and p.get("steps")]
+    if len(active) > 1:
+        total = sum(len(p.get("steps") or []) for p in active)
+        return "点击%d方案/%d步" % (len(active), total)
+    src = active[0] if active else (plans[0] if plans else ck)
+    steps = [s for s in (src.get("steps") or []) if isinstance(s, dict)]
+    loop = max(1, int(src.get("loop", 1) or 1))
+    if not steps:
+        return "点击"
+    txt = "点击%d步" % len(steps)
+    if loop > 1:
+        txt += "×%d轮" % loop
+    return txt
 
 
 def normalize_popup(p):
@@ -1333,19 +1445,6 @@ def popup_rect_for(rule):
     w = max(40, min(w, vx + vw - x))
     h = max(30, min(h, vy + vh - y))
     return (x, y, w, h)
-
-
-def click_summary(ck):
-    """一行描述点击序列，用于列表和日志。"""
-    ck = ck or {}
-    steps = [s for s in (ck.get("steps") or []) if isinstance(s, dict)]
-    loop = max(1, int(ck.get("loop", 1) or 1))
-    if not steps:
-        return "点击"
-    txt = "点击%d步" % len(steps)
-    if loop > 1:
-        txt += "×%d轮" % loop
-    return txt
 
 
 def _merge_rule(d, template=None):
@@ -2111,13 +2210,20 @@ def play_sound(cfg, stop_event=None):
 # ----------------------------------------------------------------------------
 
 class ClickSequence(threading.Thread):
-    """按顺序执行一条规则的多步点击：每步可设点击次数与“之后等待”，整体可循环。"""
+    """按列表顺序执行多个点击方案；每个方案内部多步骤、可选循环。"""
 
-    def __init__(self, app, rule_id, cfg, relative=False, hwnd=0):
+    def __init__(self, app, rule_id, plans, relative=False, hwnd=0):
         super().__init__(daemon=True, name="pixel-watch-clicks")
         self.app = app
         self.rule_id = rule_id
-        self.cfg = json.loads(json.dumps(cfg))
+        if isinstance(plans, dict):
+            one = json.loads(json.dumps(plans))
+            if relative:
+                one["relative"] = True
+            plans = [one]
+        else:
+            plans = json.loads(json.dumps(plans or []))
+        self.plans = [normalize_click_plan(p) for p in plans if isinstance(p, dict)]
         self.relative = bool(relative)
         self.hwnd = int(hwnd or 0)
         self.token = uuid.uuid4().hex[:8]
@@ -2128,70 +2234,137 @@ class ClickSequence(threading.Thread):
 
     def run(self):
         app = self.app
-        cfg = self.cfg
-        steps = [normalize_step(s) for s in (cfg.get("steps") or []) if isinstance(s, dict)]
-        loop = max(1, int(cfg.get("loop", 1)))
+        plans = self.plans
         vx, vy, vw, vh = virtual_rect()
-        origin = get_cursor_pos() if cfg.get("silent", True) else None
-        done_steps = 0
         done_clicks = 0
         reason = ""
-        app.post_log("🖱 点击序列开始：%d 步 × %d 轮" % (len(steps), loop), "ok")
+        app.post_log("🖱 点击序列开始：%d 个方案" % len(plans), "ok")
         try:
-            if not steps:
-                reason = "没有步骤"
+            if not plans:
+                reason = "没有方案"
                 return
-            for li in range(loop):
-                for si, st in enumerate(steps):
-                    if self._stop.is_set():
-                        reason = "已停止"
-                        return
-                    if app.click_panic():
-                        reason = "紧急停止保护中"
-                        return
-                    x, y = int(st["x"]), int(st["y"])
-                    if self.relative:
-                        o = client_origin(self.hwnd)
-                        if not o:
-                            app.post_log("点击序列中止：目标窗口已不存在，无法换算相对坐标。", "err")
-                            reason = "目标窗口不存在"
-                            return
-                        x += o[0]
-                        y += o[1]
-                    if not (vx <= x < vx + vw and vy <= y < vy + vh):
-                        app.post_log("点击序列中止：(%d,%d) 不在屏幕范围内。" % (x, y), "err")
-                        reason = "坐标越界"
-                        return
-                    if not app.take_click_token():
-                        app.post_log("点击序列中止：已达每分钟点击上限。", "err")
-                        reason = "限流"
-                        return
-                    send_click(x, y, st["button"], bool(st["double"]),
-                               int(st["times"]), self._stop)
-                    done_steps += 1
-                    done_clicks += int(st["times"])
-                    last = (li == loop - 1 and si == len(steps) - 1)
-                    if not last:
-                        wait = float(st.get("wait_ms", 200)) / 1000.0
-                        if wait > 0 and self._stop.wait(wait):
-                            reason = "已停止"
-                            return
+            for plan in plans:
+                steps = plan["steps"]
+                loop = max(1, int(plan.get("loop", 1)))
+                if not steps:
+                    continue
+                delay = max(0, int(plan.get("delay_ms", 0))) / 1000.0
+                if delay > 0 and self._stop.wait(delay):
+                    reason = "已停止"
+                    return
+                origin = get_cursor_pos() if plan.get("silent", True) else None
+                rel = bool(plan.get("relative"))
+                try:
+                    for li in range(loop):
+                        for si, st in enumerate(steps):
+                            if self._stop.is_set():
+                                reason = "已停止"
+                                return
+                            if app.click_panic():
+                                reason = "紧急停止保护中"
+                                return
+                            x, y = int(st["x"]), int(st["y"])
+                            if rel:
+                                o = client_origin(self.hwnd)
+                                if not o:
+                                    app.post_log("点击序列中止：目标窗口已不存在，无法换算相对坐标。", "err")
+                                    reason = "目标窗口不存在"
+                                    return
+                                x += o[0]
+                                y += o[1]
+                            if not (vx <= x < vx + vw and vy <= y < vy + vh):
+                                app.post_log("点击序列中止：(%d,%d) 不在屏幕范围内。" % (x, y), "err")
+                                reason = "坐标越界"
+                                return
+                            if not app.take_click_token():
+                                app.post_log("点击序列中止：已达每分钟点击上限。", "err")
+                                reason = "限流"
+                                return
+                            send_click(x, y, st["button"], bool(st["double"]),
+                                       int(st["times"]), self._stop)
+                            done_clicks += int(st["times"])
+                            last = (li == loop - 1 and si == len(steps) - 1)
+                            if not last:
+                                wait = float(st.get("wait_ms", 200)) / 1000.0
+                                if wait > 0 and self._stop.wait(wait):
+                                    reason = "已停止"
+                                    return
+                finally:
+                    if origin:
+                        try:
+                            user32.SetCursorPos(int(origin[0]), int(origin[1]))
+                        except Exception:
+                            pass
+                if self._stop.is_set():
+                    reason = "已停止"
+                    return
         except Exception as e:
             reason = "出错：%s" % e
             app.post_log("点击序列出错：%s" % e, "err")
         finally:
-            if origin:
-                try:
-                    user32.SetCursorPos(int(origin[0]), int(origin[1]))
-                except Exception:
-                    pass
             if not reason:
-                app.post_log("🖱 点击序列完成：%d 步 × %d 轮，共点击 %d 次。" % (
-                    len(steps), loop, done_clicks), "ok")
+                app.post_log("🖱 点击序列完成：%d 个方案，共点击 %d 次。" % (
+                    len(plans), done_clicks), "ok")
             elif reason not in ("已停止", "紧急停止保护中"):
                 app.post_log("🖱 点击序列中止：%s（已执行 %d 次点击）" % (reason, done_clicks), "warn")
             app.post_event({"kind": "seq_done", "rule_id": self.rule_id,
                             "token": self.token, "clicks": done_clicks, "reason": reason})
+
+
+# ----------------------------------------------------------------------------
+# F2b. 键盘序列
+# ----------------------------------------------------------------------------
+
+class KeySequence(threading.Thread):
+    """按顺序发送多个组合键，每步可设后等待；用于单键或多步键盘动作。"""
+
+    def __init__(self, app, rule_id, cfg):
+        super().__init__(daemon=True, name="pixel-watch-keys")
+        self.app = app
+        self.rule_id = rule_id
+        self.cfg = normalize_keys(json.loads(json.dumps(cfg or {})))
+        self.token = uuid.uuid4().hex[:8]
+        self._stop = threading.Event()
+
+    def stop(self):
+        self._stop.set()
+
+    def run(self):
+        app = self.app
+        cfg = self.cfg
+        steps = [s for s in (cfg.get("steps") or []) if s.get("combo")]
+        delay = max(0, int(cfg.get("delay_ms", 0))) / 1000.0
+        reason = ""
+        done = 0
+        app.post_log("⌨ 键盘序列开始：%d 步" % len(steps), "ok")
+        try:
+            if not steps:
+                reason = "没有按键"
+                return
+            if delay > 0 and self._stop.wait(delay):
+                reason = "已停止"
+                return
+            for i, st in enumerate(steps):
+                if self._stop.is_set() or app.click_panic():
+                    reason = "已停止"
+                    return
+                send_keys(st["combo"], self._stop)
+                done += 1
+                if i < len(steps) - 1:
+                    wait = float(st.get("wait_ms", 200)) / 1000.0
+                    if wait > 0 and self._stop.wait(wait):
+                        reason = "已停止"
+                        return
+        except Exception as e:
+            reason = "出错：%s" % e
+            app.post_log("键盘序列出错：%s" % e, "err")
+        finally:
+            if not reason:
+                app.post_log("⌨ 键盘序列完成：共发送 %d 步。" % done, "ok")
+            elif reason not in ("已停止",):
+                app.post_log("⌨ 键盘序列中止：%s（已发送 %d 步）" % (reason, done), "warn")
+            app.post_event({"kind": "keys_done", "rule_id": self.rule_id,
+                            "token": self.token, "keys": done, "reason": reason})
 
 
 # ----------------------------------------------------------------------------
@@ -2588,6 +2761,8 @@ class App:
         self._click_times = []
         self._click_lock = threading.Lock()
         self._click_seq = None
+        self._key_seq = None
+        self._click_plan_idx = 0
         self._active_click_token = None
         self._active_click_points = []
         self._pending_modal = {}
@@ -2908,7 +3083,42 @@ class App:
         ttk.Button(btns, text="刷新预览一次（暂停时用）", command=self._refresh_preview).pack(anchor="w", pady=2)
         ttk.Button(btns, text="立即试运行一次（弹窗/声音/点击）", command=self._test_rule).pack(anchor="w", pady=2)
 
+    def _scrollable(self, parent):
+        """给内容较多的页签加纵向滚动，避免窗口不够高时底部控件被裁掉。"""
+        canvas = tk.Canvas(parent, highlightthickness=0)
+        vsb = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vsb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        inner = ttk.Frame(canvas)
+        win = canvas.create_window((0, 0), window=inner, anchor="nw")
+
+        def on_inner(e):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+        def on_canvas(e):
+            canvas.itemconfigure(win, width=e.width)
+
+        def on_wheel(e):
+            try:
+                canvas.yview_scroll(int(-e.delta / 120), "units")
+            except Exception:
+                pass
+
+        def bind_wheel(_):
+            canvas.bind_all("<MouseWheel>", on_wheel)
+
+        def unbind_wheel(_):
+            canvas.unbind_all("<MouseWheel>")
+
+        inner.bind("<Configure>", on_inner)
+        canvas.bind("<Configure>", on_canvas)
+        inner.bind("<Enter>", bind_wheel)
+        inner.bind("<Leave>", unbind_wheel)
+        return inner
+
     def _build_tab_actions(self, f):
+        f = self._scrollable(f)
         f.columnconfigure(0, weight=1)
 
         # 弹窗
@@ -3002,11 +3212,44 @@ class App:
         g3 = ttk.LabelFrame(f, text=" 自动点击（多步骤序列） ", padding=10)
         g3.grid(row=2, column=0, sticky="ew", pady=(10, 0))
 
+        # 点击方案列表（按顺序执行所有已启用方案）
+        pf = ttk.Frame(g3)
+        pf.pack(fill="x", pady=(0, 6))
+        self.click_plans_tree = ttk.Treeview(
+            pf, columns=("on", "name", "n", "loop"), show="headings",
+            height=3, selectmode="browse")
+        for col, head, w, anchor in (("on", "启用", 44, "center"),
+                                     ("name", "方案名称", 150, "w"),
+                                     ("n", "步骤", 50, "center"),
+                                     ("loop", "循环", 50, "center")):
+            self.click_plans_tree.heading(col, text=head)
+            self.click_plans_tree.column(col, width=w, anchor=anchor,
+                                         stretch=(col == "name"))
+        self.click_plans_tree.pack(side="left", fill="x", expand=True)
+        self.click_plans_tree.bind("<<TreeviewSelect>>", self._on_plan_select)
+        pfb = ttk.Frame(pf)
+        pfb.pack(side="left", fill="y", padx=(6, 0))
+        ttk.Button(pfb, text="＋ 新增", width=7,
+                   command=self._add_plan).pack(fill="x")
+        ttk.Button(pfb, text="复制", width=7,
+                   command=self._copy_plan).pack(fill="x", pady=(2, 0))
+        ttk.Button(pfb, text="删除", width=7,
+                   command=self._del_plan).pack(fill="x", pady=(2, 0))
+        pfb2 = ttk.Frame(pf)
+        pfb2.pack(side="left", fill="y", padx=(4, 0))
+        ttk.Button(pfb2, text="↑", width=3,
+                   command=lambda: self._move_plan(-1)).pack()
+        ttk.Button(pfb2, text="↓", width=3,
+                   command=lambda: self._move_plan(1)).pack(pady=(2, 0))
+
         r = ttk.Frame(g3)
         r.pack(fill="x")
         self.v_click = tk.BooleanVar(value=False)
-        ttk.Checkbutton(r, text="启用", variable=self.v_click).pack(side="left")
-        ttk.Label(r, text="触发后延迟").pack(side="left", padx=(18, 4))
+        ttk.Checkbutton(r, text="启用本方案", variable=self.v_click).pack(side="left")
+        ttk.Label(r, text="方案名称").pack(side="left", padx=(14, 4))
+        self.v_cname = tk.StringVar()
+        ttk.Entry(r, textvariable=self.v_cname, width=14).pack(side="left")
+        ttk.Label(r, text="触发后延迟").pack(side="left", padx=(14, 4))
         self.v_cdelay = tk.StringVar()
         ttk.Spinbox(r, from_=0, to=600000, increment=50, width=6,
                     textvariable=self.v_cdelay).pack(side="left")
@@ -3084,13 +3327,14 @@ class App:
         ttk.Button(r, text="拾取坐标并添加…", command=self._pick_point_add).pack(side="left")
         ttk.Button(r, text="试跑整段序列", command=self._test_sequence).pack(side="left", padx=(6, 0))
         ttk.Button(r, text="停止点击", width=8, command=self._stop_clicks).pack(side="left", padx=(6, 0))
-        ttk.Label(g3, text="按顺序执行每个步骤；「次数」是本步点击几下，「后等待」是这一步做完后隔多久做下一步；"
-                           "「整体循环」会把整段序列重复多次。每 60 秒最多 30 次点击，超限自动中止。\n"
-                           "勾选「坐标相对目标窗口客户区」后，步骤坐标以窗口客户区左上角为原点，窗口移动也会点对位置"
+        ttk.Label(g3, text="可以建多个具名方案：勾选「启用本方案」的方案会按列表从上到下依次执行；"
+                           "每个方案内部按步骤顺序点击，「次数」是本步点几下，「后等待」是这一步做完后隔多久做下一步，"
+                           "「整体循环」把该方案重复多次。每 60 秒最多 30 次点击，超限自动中止。\n"
+                           "勾选「坐标相对目标窗口客户区」后，该方案步骤坐标以窗口客户区左上角为原点，窗口移动也会点对位置"
                            "（需抓取方式为「指定窗口」）；「拾取坐标并添加」会自动换算。",
-                  foreground="#777", wraplength=640, justify="left").pack(anchor="w", pady=(8, 0))
+                  foreground="#777", wraplength=660, justify="left").pack(anchor="w", pady=(8, 0))
 
-        g4 = ttk.LabelFrame(f, text=" 键盘动作（组合键） ", padding=10)
+        g4 = ttk.LabelFrame(f, text=" 键盘动作（多步骤组合键） ", padding=10)
         g4.grid(row=3, column=0, sticky="ew", pady=(10, 0))
         r = ttk.Frame(g4)
         r.pack(fill="x")
@@ -3101,19 +3345,53 @@ class App:
         ttk.Spinbox(r, from_=0, to=600000, increment=50, width=6,
                     textvariable=self.v_kdelay).pack(side="left")
         ttk.Label(r, text="ms").pack(side="left", padx=(2, 16))
+
+        kf = ttk.Frame(g4)
+        kf.pack(fill="x", pady=(6, 4))
+        self.keys_tree = ttk.Treeview(kf, columns=("i", "combo", "w"),
+                                      show="headings", height=3, selectmode="browse")
+        for col, head, w, anchor in (("i", "#", 34, "center"),
+                                     ("combo", "组合键", 190, "w"),
+                                     ("w", "后等待(ms)", 92, "center")):
+            self.keys_tree.heading(col, text=head)
+            self.keys_tree.column(col, width=w, anchor=anchor,
+                                  stretch=(col == "combo"))
+        self.keys_tree.pack(side="left", fill="x", expand=True)
+        self.keys_tree.bind("<<TreeviewSelect>>", self._on_ksel)
+
+        r = ttk.Frame(g4)
+        r.pack(fill="x", pady=(2, 2))
         ttk.Label(r, text="组合键").pack(side="left")
         self.v_kcombo = tk.StringVar()
-        ttk.Entry(r, textvariable=self.v_kcombo, width=26).pack(side="left", padx=(4, 8))
-        ttk.Button(r, text="发送测试", command=self._test_keys).pack(side="left")
+        ttk.Entry(r, textvariable=self.v_kcombo, width=22).pack(side="left", padx=(4, 10))
+        ttk.Label(r, text="后等待").pack(side="left")
+        self.v_kwait = tk.StringVar(value="200")
+        ttk.Spinbox(r, from_=0, to=600000, increment=50, width=6,
+                    textvariable=self.v_kwait).pack(side="left", padx=(4, 2))
+        ttk.Label(r, text="ms").pack(side="left", padx=(2, 8))
+
+        r = ttk.Frame(g4)
+        r.pack(fill="x")
+        ttk.Button(r, text="＋ 添加步骤", command=self._kadd).pack(side="left")
+        ttk.Button(r, text="应用到选中", command=self._kupdate).pack(side="left", padx=6)
+        ttk.Button(r, text="删除", width=6, command=self._kdel).pack(side="left")
+        ttk.Button(r, text="↑", width=3, command=lambda: self._kmove(-1)).pack(side="left", padx=(6, 0))
+        ttk.Button(r, text="↓", width=3, command=lambda: self._kmove(1)).pack(side="left", padx=(2, 0))
+        ttk.Separator(r, orient="vertical").pack(side="left", fill="y", padx=10)
+        ttk.Button(r, text="发送当前组合键", command=self._test_keys).pack(side="left")
+        ttk.Button(r, text="试跑整段按键", command=self._test_key_steps).pack(side="left", padx=(6, 0))
+        ttk.Button(r, text="停止点击", width=8, command=self._stop_clicks).pack(side="left", padx=(6, 0))
+
         r = ttk.Frame(g4)
         r.pack(fill="x", pady=(8, 0))
         self.v_notify = tk.BooleanVar(value=False)
         ttk.Checkbutton(r, text="同时显示 Windows 通知（右下角托盘气泡）",
                         variable=self.v_notify).pack(side="left")
-        ttk.Label(g4, text="用 + 连接，例如 ctrl+shift+s、ctrl+enter、alt+f4、enter。"
-                           "支持 ctrl / shift / alt / win、字母数字、F1–F12、Enter / Esc / Tab / "
-                           "Space / 方向键 / Home / End / PageUp / PageDown 等。",
-                  foreground="#777", wraplength=680, justify="left").pack(anchor="w", pady=(8, 0))
+        ttk.Label(g4, text="单个按键直接写名字，例如 f、f5、enter、space；组合键用 + 连接，例如 ctrl+shift+s、ctrl+enter。"
+                           "支持 ctrl / shift / alt / win、字母数字、F1–F12、Enter / Esc / Tab / Space / "
+                           "方向键 / Home / End / PageUp / PageDown 等。多个步骤按顺序发送，每步可设后等待。",
+                  foreground="#777", wraplength=680, justify="left").pack(
+            anchor="w", pady=(8, 0))
 
     # ---------------- 规则与表单 ----------------
     def _load_form(self):
@@ -3168,23 +3446,19 @@ class App:
             self.v_snd_rep.set(str(s.get("repeat", 1)))
             self.lbl_wav.configure(text=(s.get("wav") or "（未选择）"))
 
-            c = a["click"]
-            c = normalize_click(c)
-            self.v_click.set(bool(c["enabled"]))
-            self.v_cdelay.set(str(c.get("delay_ms", 300)))
-            self.v_cloop.set(str(c.get("loop", 1)))
-            self.v_silent.set(bool(c.get("silent", True)))
-            self.v_crel.set(bool(c.get("relative", False)))
+            c = normalize_click(a["click"])
+            self._click_plan_idx = 0
+            self._refresh_plan_tree(select=0)
 
-            k = a.get("keys") or normalize_keys({})
+            k = normalize_keys(a.get("keys") or {})
             self.v_keys.set(bool(k.get("enabled", False)))
             self.v_kdelay.set(str(k.get("delay_ms", 300)))
-            self.v_kcombo.set(k.get("combo") or "")
+            steps = k.get("steps") or []
+            self._fill_keys_tree(steps)
+            if steps:
+                self.keys_tree.selection_set("0")
+                self._load_keditor(steps[0])
             self.v_notify.set(bool((a.get("notify") or {}).get("enabled", False)))
-            self._fill_steps_tree(c.get("steps") or [])
-            if c.get("steps"):
-                self.steps_tree.selection_set("0")
-                self._load_step_editor(c["steps"][0])
 
             sc = normalize_schedule(self.cfg.get("schedule"))
             self.v_sched_enabled.set(sc["enabled"])
@@ -3208,8 +3482,8 @@ class App:
                  "v_pop", "v_pop_color", "v_pop_dur", "v_pop_blink", "v_pop_alpha",
                  "v_pop_ct", "v_pop_text", "v_pop_area", "v_px", "v_py", "v_pw", "v_ph",
                  "v_snd", "v_snd_kind", "v_snd_rep",
-                 "v_click", "v_cdelay", "v_cloop", "v_silent", "v_crel",
-                 "v_keys", "v_kdelay", "v_kcombo", "v_notify",
+                 "v_click", "v_cdelay", "v_cloop", "v_silent", "v_crel", "v_cname",
+                 "v_keys", "v_kdelay", "v_kcombo", "v_kwait", "v_notify",
                  "v_sched_enabled", "v_sched_auto"]
         vars_ = [getattr(self, n) for n in names if hasattr(self, n)]
         for arr in ("v_day_on", "v_day_ranges"):
@@ -3302,20 +3576,27 @@ class App:
             s["kind"] = _combo_key(self.v_snd_kind, SOUND_OPTS, "alarm")
             s["repeat"] = max(1, min(20, int(_num(self.v_snd_rep, 1))))
 
-            c = r["actions"]["click"]
-            c["enabled"] = bool(self.v_click.get())
-            c["delay_ms"] = max(0, min(600000, int(_num(self.v_cdelay, 300))))
-            c["loop"] = max(1, min(999, int(_num(self.v_cloop, 1))))
-            c["silent"] = bool(self.v_silent.get())
-            c["relative"] = bool(self.v_crel.get())
-            normalize_click(c)  # 保证 steps 结构存在
+            c = normalize_click(r["actions"]["click"])
+            plans = c["plans"]
+            i = max(0, min(int(getattr(self, "_click_plan_idx", 0)), len(plans) - 1))
+            plan = plans[i]
+            plan["enabled"] = bool(self.v_click.get())
+            plan["name"] = self.v_cname.get().strip()[:40] or ("方案 %d" % (i + 1))
+            plan["delay_ms"] = max(0, min(600000, int(_num(self.v_cdelay, 300))))
+            plan["loop"] = max(1, min(999, int(_num(self.v_cloop, 1))))
+            plan["silent"] = bool(self.v_silent.get())
+            plan["relative"] = bool(self.v_crel.get())
+            self._sync_click_mirror(c)
+            normalize_click(c)  # 同步顶层镜像字段
+            self._click_plan_idx = i
+            self._update_plan_row()
 
             k = r["actions"].get("keys")
             if not isinstance(k, dict):
-                k = r["actions"]["keys"] = normalize_keys({})
+                k = r["actions"]["keys"] = {}
             k["enabled"] = bool(self.v_keys.get())
             k["delay_ms"] = max(0, min(600000, int(_num(self.v_kdelay, 300))))
-            k["combo"] = self.v_kcombo.get().strip()
+            normalize_keys(k)
             n = r["actions"].get("notify")
             if not isinstance(n, dict):
                 n = r["actions"]["notify"] = normalize_notify({})
@@ -3482,8 +3763,10 @@ class App:
                 acts.append("弹窗")
             if a["sound"]["enabled"]:
                 acts.append("声音")
-            if a["click"]["enabled"]:
+            if enabled_click_plans(normalize_click(a["click"])):
                 acts.append(click_summary(a["click"]))
+            if (a.get("keys") or {}).get("enabled") and (a.get("keys") or {}).get("steps"):
+                acts.append("按键%d步" % len(a["keys"]["steps"]))
             if not r["enabled"]:
                 status, tag = "停用", ("off",)
             elif self.engine.paused:
@@ -3710,6 +3993,8 @@ class App:
                     self._on_tray(ev.get("cmd"))
                 elif kind == "seq_done":
                     self._on_seq_done(ev)
+                elif kind == "keys_done":
+                    self._key_seq = None
                 elif kind == "pending":
                     self._log("⏳「%s」检测到变化，持续 %s 未恢复才告警（期间恢复则取消）。" % (
                         ev["rule"]["name"], fmt_duration(ev.get("confirm_s", 0))), "warn")
@@ -3730,10 +4015,10 @@ class App:
             acts.append("弹窗")
         if a["sound"]["enabled"]:
             acts.append("声音")
-        if a["click"]["enabled"]:
+        if enabled_click_plans(normalize_click(a["click"])):
             acts.append(click_summary(a["click"]))
-        if (a.get("keys") or {}).get("enabled"):
-            acts.append("按键")
+        if (a.get("keys") or {}).get("enabled") and (a.get("keys") or {}).get("steps"):
+            acts.append("按键%d步" % len(a["keys"]["steps"]))
         if (a.get("notify") or {}).get("enabled"):
             acts.append("通知")
         self._log("⚠ 触发「%s」 色差=%.1f 变化=%.1f%% → %s" % (
@@ -3758,21 +4043,27 @@ class App:
         return names if len(names) > 1 else None
 
     def _click_points_of(self, rule):
-        """点击坐标（相对模式下换算成屏幕绝对坐标，用于弹窗遮挡判断）。"""
-        c = rule["actions"]["click"]
-        pts = [(int(st.get("x", 0)), int(st.get("y", 0)))
-               for st in (c.get("steps") or []) if isinstance(st, dict)]
-        if c.get("relative") and rule.get("capture") == "window":
-            hwnd = int((rule.get("window") or {}).get("hwnd") or 0)
-            o = client_origin(hwnd)
-            if o and pts:
-                pts = [(x + o[0], y + o[1]) for x, y in pts]
+        """所有启用方案的点击坐标（相对模式换算成屏幕绝对坐标，用于弹窗遮挡判断）。"""
+        c = normalize_click(rule["actions"]["click"])
+        hwnd = int((rule.get("window") or {}).get("hwnd") or 0)
+        is_win = rule.get("capture") == "window"
+        pts = []
+        for plan in enabled_click_plans(c):
+            o = client_origin(hwnd) if (plan.get("relative") and is_win) else None
+            for st in (plan.get("steps") or []):
+                if not isinstance(st, dict):
+                    continue
+                x, y = int(st.get("x", 0)), int(st.get("y", 0))
+                if o:
+                    x += o[0]
+                    y += o[1]
+                pts.append((x, y))
         return pts
 
     def _popup_covers_click(self, rule):
         """弹窗矩形是否盖住了“本次或正在执行的”任何点击坐标。"""
         pts = list(self._active_click_points)
-        if rule["actions"]["click"].get("enabled"):
+        if enabled_click_plans(normalize_click(rule["actions"]["click"])):
             pts += self._click_points_of(rule)
         if not pts:
             return False
@@ -3782,7 +4073,11 @@ class App:
     def _run_actions(self, rule, value=0.0, ratio=0.0, test=False):
         a = rule["actions"]
         pop = a["popup"]
-        click = a["click"]
+        click = normalize_click(a.get("click") or {})
+        keys = normalize_keys(a.get("keys") or {})
+        plans = enabled_click_plans(click)
+        has_click = bool(plans)
+        has_keys = bool(keys.get("enabled") and keys.get("steps"))
         modal = pop["enabled"] and not pop.get("click_through", True)
 
         acts = []
@@ -3790,11 +4085,10 @@ class App:
             acts.append("弹窗")
         if a["sound"]["enabled"]:
             acts.append("声音")
-        if click["enabled"]:
+        if has_click:
             acts.append(click_summary(click))
-        keys = a.get("keys") or {}
-        if keys.get("enabled"):
-            acts.append("按键")
+        if has_keys:
+            acts.append("按键%d步" % len(keys["steps"]))
         if (a.get("notify") or {}).get("enabled"):
             acts.append("通知")
         self._record_trigger(rule, value, ratio, acts, test=test)
@@ -3804,17 +4098,16 @@ class App:
             return
         merged = self._merged_names(rule) if pop["enabled"] else None
 
-        if keys.get("enabled") and (keys.get("combo") or "").strip():
-            self._after(max(0, int(keys.get("delay_ms", 300))), self._do_keys, rule)
+        if has_keys:
+            self._start_key_sequence(rule)
 
-        if click["enabled"]:
-            delay = int(click.get("delay_ms", 300))
+        if has_click:
             if modal:
                 # 模态弹窗会挡住鼠标，等整段点击序列结束再弹
                 self._pending_modal[rule.get("id")] = (rule, value, ratio)
-            self._after(delay, self._start_click_sequence, rule)
+            self._start_click_sequence(rule)
 
-        if pop["enabled"] and not (modal and click["enabled"]):
+        if pop["enabled"] and not (modal and has_click):
             force = False
             if not pop.get("click_through", True) and self._popup_covers_click(rule):
                 force = True
@@ -3861,8 +4154,9 @@ class App:
 
     # ---------------- 点击序列（线程执行） ----------------
     def _start_click_sequence(self, rule):
-        cfg = rule["actions"]["click"]
-        if not cfg.get("enabled"):
+        cfg = normalize_click(rule["actions"]["click"])
+        plans = enabled_click_plans(cfg)
+        if not plans:
             self._finish_pending_modal(rule.get("id"))
             return
         with self._click_lock:
@@ -3880,13 +4174,24 @@ class App:
                 self._log("点击前已关闭 %d 个挡住点击位置的弹窗。" % closed, "warn")
             self._active_click_points = pts
             hwnd = int((rule.get("window") or {}).get("hwnd") or 0)
-            relative = bool(cfg.get("relative")) and rule.get("capture") == "window"
-            if relative and not hwnd:
-                self._log("相对坐标模式：目标窗口句柄丢失，将改用绝对坐标。", "warn")
-                relative = False
-            seq = ClickSequence(self, rule.get("id"), cfg, relative, hwnd)
+            if rule.get("capture") != "window":
+                hwnd = 0
+            seq = ClickSequence(self, rule.get("id"), plans, False, hwnd)
             self._click_seq = seq
             self._active_click_token = seq.token
+            seq.start()
+
+    def _start_key_sequence(self, rule):
+        cfg = normalize_keys(rule["actions"].get("keys") or {})
+        if not (cfg.get("enabled") and cfg.get("steps")):
+            return
+        with self._click_lock:
+            seq = getattr(self, "_key_seq", None)
+            if seq is not None and seq.is_alive():
+                self._log("上一次键盘序列仍在执行，本次跳过按键。", "warn")
+                return
+            seq = KeySequence(self, rule.get("id"), cfg)
+            self._key_seq = seq
             seq.start()
 
     def _stop_click_sequence(self):
@@ -3894,13 +4199,22 @@ class App:
         if seq is not None and seq.is_alive():
             seq.stop()
             self._log("正在停止点击序列…", "warn")
+        kseq = getattr(self, "_key_seq", None)
+        if kseq is not None and kseq.is_alive():
+            kseq.stop()
 
     def _stop_clicks(self):
+        stopped = False
         seq = getattr(self, "_click_seq", None)
-        if seq is None or not seq.is_alive():
-            self._log("当前没有正在执行的点击序列。")
-            return
-        self._stop_click_sequence()
+        if seq is not None and seq.is_alive():
+            seq.stop()
+            stopped = True
+        kseq = getattr(self, "_key_seq", None)
+        if kseq is not None and kseq.is_alive():
+            kseq.stop()
+            stopped = True
+        if not stopped:
+            self._log("当前没有正在执行的点击/键盘序列。")
 
     def _finish_pending_modal(self, rule_id):
         pending = self._pending_modal.pop(rule_id, None)
@@ -4825,10 +5139,181 @@ class App:
         self._log("已选择窗口「%s」，抓取方式：指定窗口。" % title)
 
     # ---------------- 点击步骤编辑 ----------------
-    def _current_click(self):
+    def _click_plans(self):
         if self.current is None or not (0 <= self.current < len(self.rules)):
+            return []
+        return normalize_click(self.rules[self.current]["actions"]["click"])["plans"]
+
+    def _current_click(self):
+        plans = self._click_plans()
+        if not plans:
             return None
-        return normalize_click(self.rules[self.current]["actions"]["click"])
+        i = max(0, min(int(getattr(self, "_click_plan_idx", 0)), len(plans) - 1))
+        self._click_plan_idx = i
+        return plans[i]
+
+    def _refresh_plan_tree(self, select=None):
+        tree = getattr(self, "click_plans_tree", None)
+        if tree is None:
+            return
+        plans = self._click_plans()
+        if not plans:
+            return
+        if select is None:
+            select = int(getattr(self, "_click_plan_idx", 0))
+        select = max(0, min(select, len(plans) - 1))
+        self._loading = True
+        try:
+            tree.delete(*tree.get_children())
+            for i, p in enumerate(plans):
+                tree.insert("", "end", iid=str(i), values=(
+                    "✓" if p.get("enabled") else "",
+                    p.get("name", ""), str(len(p.get("steps") or [])),
+                    str(p.get("loop", 1))))
+            tree.selection_set(str(select))
+            self._click_plan_idx = select
+            self._load_plan_editor(plans[select])
+        finally:
+            self._loading = False
+
+    def _load_plan_editor(self, plan):
+        self.v_click.set(bool(plan.get("enabled", True)))
+        self.v_cname.set(plan.get("name", ""))
+        self.v_cdelay.set(str(plan.get("delay_ms", 300)))
+        self.v_cloop.set(str(plan.get("loop", 1)))
+        self.v_silent.set(bool(plan.get("silent", True)))
+        self.v_crel.set(bool(plan.get("relative", False)))
+        steps = plan.get("steps") or []
+        self._fill_steps_tree(steps)
+        if steps:
+            self.steps_tree.selection_set("0")
+            self._load_step_editor(steps[0])
+
+    def _on_plan_select(self, event=None):
+        if self._loading:
+            return
+        sel = self.click_plans_tree.selection()
+        if not sel:
+            return
+        # 先把上一个方案未保存的编辑落盘，再切换
+        if self._apply_job:
+            try:
+                self.root.after_cancel(self._apply_job)
+            except Exception:
+                pass
+            self._apply_job = None
+        try:
+            self._apply_form()
+        except Exception:
+            pass
+        self._click_plan_idx = int(sel[0])
+        plans = self._click_plans()
+        if 0 <= self._click_plan_idx < len(plans):
+            self._loading = True
+            try:
+                self._load_plan_editor(plans[self._click_plan_idx])
+            finally:
+                self._loading = False
+
+    def _sync_click_mirror(self, ck):
+        """方案列表变化后，先把顶层镜像字段指向新的第一方案，再规范化。"""
+        plans = ck.get("plans") or []
+        if not plans:
+            return
+        p0 = plans[0]
+        for k in ("steps", "loop", "delay_ms", "silent", "relative"):
+            ck[k] = p0.get(k)
+        ck["enabled"] = any(p.get("enabled") for p in plans)
+
+    def _add_plan(self):
+        plans = self._click_plans()
+        if self.current is None or not plans:
+            return
+        self._apply_form()
+        plans = self._click_plans()
+        p = normalize_click_plan({
+            "name": "方案 %d" % (len(plans) + 1),
+            "enabled": True, "delay_ms": 300, "loop": 1, "silent": True,
+            "relative": False,
+            "steps": [{"x": 0, "y": 0, "button": "left", "double": False,
+                       "times": 1, "wait_ms": 200}],
+        })
+        ck = normalize_click(self.rules[self.current]["actions"]["click"])
+        ck["plans"].append(p)
+        self._sync_click_mirror(ck)
+        normalize_click(ck)
+        self._refresh_plan_tree(select=len(plans))
+        self._schedule_save()
+        self._log("已新增点击方案「%s」。" % p["name"])
+
+    def _copy_plan(self):
+        if self.current is None:
+            return
+        self._apply_form()
+        i = int(getattr(self, "_click_plan_idx", 0))
+        ck = normalize_click(self.rules[self.current]["actions"]["click"])
+        plans = ck["plans"]
+        if not (0 <= i < len(plans)):
+            return
+        p = json.loads(json.dumps(plans[i]))
+        p["id"] = "ck-" + uuid.uuid4().hex[:8]
+        p["name"] = (p.get("name") or "方案")[:30] + " 副本"
+        plans.insert(i + 1, normalize_click_plan(p))
+        self._sync_click_mirror(ck)
+        normalize_click(ck)
+        self._refresh_plan_tree(select=i + 1)
+        self._schedule_save()
+        self._log("已复制点击方案「%s」。" % p["name"])
+
+    def _del_plan(self):
+        if self.current is None:
+            return
+        ck = normalize_click(self.rules[self.current]["actions"]["click"])
+        plans = ck["plans"]
+        if len(plans) <= 1:
+            self._log("至少要保留一个点击方案；不想点击可以取消勾选「启用本方案」。", "warn")
+            return
+        i = int(getattr(self, "_click_plan_idx", 0))
+        if 0 <= i < len(plans):
+            name = plans[i].get("name", "")
+            plans.pop(i)
+            self._sync_click_mirror(ck)
+            normalize_click(ck)
+            self._refresh_plan_tree(select=max(0, i - 1))
+            self._schedule_save()
+            self._log("已删除点击方案「%s」。" % name)
+
+    def _move_plan(self, delta):
+        if self.current is None:
+            return
+        self._apply_form()
+        i = int(getattr(self, "_click_plan_idx", 0))
+        ck = normalize_click(self.rules[self.current]["actions"]["click"])
+        plans = ck["plans"]
+        j = i + delta
+        if 0 <= i < len(plans) and 0 <= j < len(plans):
+            plans[i], plans[j] = plans[j], plans[i]
+            self._sync_click_mirror(ck)
+            normalize_click(ck)
+            self._refresh_plan_tree(select=j)
+            self._schedule_save()
+
+    def _update_plan_row(self):
+        tree = getattr(self, "click_plans_tree", None)
+        if tree is None:
+            return
+        i = int(getattr(self, "_click_plan_idx", 0))
+        plans = self._click_plans()
+        if not (0 <= i < len(plans)) or str(i) not in tree.get_children():
+            return
+        p = plans[i]
+        try:
+            tree.item(str(i), values=("✓" if p.get("enabled") else "",
+                                      p.get("name", ""),
+                                      str(len(p.get("steps") or [])),
+                                      str(p.get("loop", 1))))
+        except Exception:
+            pass
 
     def _steps(self):
         c = self._current_click()
@@ -4933,6 +5418,142 @@ class App:
                 self._load_step_editor(c["steps"][select])
         finally:
             self._loading = False
+        self._update_plan_row()
+
+    # ---------------- 键盘步骤编辑 ----------------
+    def _current_keys(self):
+        if self.current is None or not (0 <= self.current < len(self.rules)):
+            return None
+        k = self.rules[self.current]["actions"].get("keys")
+        if not isinstance(k, dict):
+            k = self.rules[self.current]["actions"]["keys"] = {}
+        return normalize_keys(k)
+
+    def _key_steps(self):
+        k = self._current_keys()
+        return k["steps"] if k else []
+
+    def _fill_keys_tree(self, steps):
+        tree = getattr(self, "keys_tree", None)
+        if tree is None:
+            return
+        tree.delete(*tree.get_children())
+        for i, st in enumerate(steps):
+            tree.insert("", "end", iid=str(i), values=(
+                str(i + 1), st.get("combo", ""), str(st.get("wait_ms", 200))))
+
+    def _load_keditor(self, st):
+        self.v_kcombo.set(st.get("combo", ""))
+        self.v_kwait.set(str(st.get("wait_ms", 200)))
+
+    def _kstep_from_editor(self):
+        combo = self.v_kcombo.get().strip()
+        if not combo:
+            return None
+        try:
+            parse_key_combo(combo)
+        except Exception as e:
+            self._log("组合键无效：%s" % e, "err")
+            return None
+        return {"combo": combo,
+                "wait_ms": max(0, min(600000, int(_num(self.v_kwait, 200))))}
+
+    def _on_ksel(self, event=None):
+        if self._loading:
+            return
+        tree = getattr(self, "keys_tree", None)
+        if tree is None:
+            return
+        sel = tree.selection()
+        if not sel:
+            return
+        steps = self._key_steps()
+        i = int(sel[0])
+        if 0 <= i < len(steps):
+            self._load_keditor(steps[i])
+
+    def _kadd(self):
+        st = self._kstep_from_editor()
+        if st is None:
+            return
+        k = self._current_keys()
+        k["steps"].append(st)
+        self._kafter(select=len(k["steps"]) - 1)
+        self._log("已添加键盘步骤 #%d。" % len(k["steps"]))
+
+    def _kupdate(self):
+        tree = getattr(self, "keys_tree", None)
+        sel = tree.selection() if tree is not None else ()
+        if not sel:
+            self._log("先在按键列表里选中一行，再点「应用到选中」。", "warn")
+            return
+        st = self._kstep_from_editor()
+        if st is None:
+            return
+        i = int(sel[0])
+        k = self._current_keys()
+        if 0 <= i < len(k["steps"]):
+            k["steps"][i] = st
+            self._kafter(select=i)
+
+    def _kdel(self):
+        tree = getattr(self, "keys_tree", None)
+        sel = tree.selection() if tree is not None else ()
+        if not sel:
+            return
+        i = int(sel[0])
+        k = self._current_keys()
+        if 0 <= i < len(k["steps"]):
+            k["steps"].pop(i)
+            self._kafter(select=min(i, max(0, len(k["steps"]) - 1)))
+
+    def _kmove(self, delta):
+        tree = getattr(self, "keys_tree", None)
+        sel = tree.selection() if tree is not None else ()
+        if not sel:
+            return
+        i = int(sel[0])
+        k = self._current_keys()
+        j = i + delta
+        if 0 <= i < len(k["steps"]) and 0 <= j < len(k["steps"]):
+            k["steps"][i], k["steps"][j] = k["steps"][j], k["steps"][i]
+            self._kafter(select=j)
+
+    def _kafter(self, select=None):
+        self._apply_form()
+        k = self._current_keys()
+        if k is None:
+            return
+        self._loading = True
+        try:
+            self._fill_keys_tree(k["steps"])
+            if select is not None and 0 <= select < len(k["steps"]):
+                self.keys_tree.selection_set(str(select))
+                self._load_keditor(k["steps"][select])
+        finally:
+            self._loading = False
+
+    def _test_key_steps(self):
+        k = self._current_keys()
+        steps = (k or {}).get("steps") or []
+        if not steps:
+            self._log("还没有键盘步骤，先填写组合键并点「＋ 添加步骤」。", "warn")
+            return
+        total = len(steps)
+        if not messagebox.askyesno(
+                "试跑键盘序列",
+                "将按顺序向当前前台窗口发送 %d 步真实按键。\n请先确认焦点在目标窗口。继续？" % total,
+                parent=self.root):
+            return
+        self._apply_form()
+        seq = getattr(self, "_key_seq", None)
+        if seq is not None and seq.is_alive():
+            self._log("上一段键盘序列仍在执行。", "warn")
+            return
+        cfg = self._current_keys()
+        seq = KeySequence(self, self.rules[self.current].get("id"), cfg)
+        self._key_seq = seq
+        seq.start()
 
     def _pick_point_add(self):
         pt = self._pick_point()
@@ -4978,19 +5599,6 @@ class App:
         self._log("⌨ 已发送 %s（%d 个键）。" % (combo, len(vks)) if ok else
                   "⌨ 按键发送被中止。", "ok" if ok else "warn")
 
-    def _do_keys(self, rule):
-        cfg = (rule.get("actions") or {}).get("keys") or {}
-        combo = (cfg.get("combo") or "").strip()
-        if not cfg.get("enabled") or not combo:
-            return
-        if getattr(self, "v_dry", None) is not None and self.v_dry.get():
-            return
-        try:
-            send_keys(combo)
-            self._log("⌨「%s」已发送按键：%s" % (rule.get("name", ""), combo), "ok")
-        except Exception as e:
-            self._log("⌨ 发送按键失败（%s）：%s" % (combo, e), "err")
-
     def _test_sequence(self):
         c = self._current_click()
         if c is None:
@@ -5001,12 +5609,29 @@ class App:
             return
         total = sum(int(s.get("times", 1)) for s in steps) * max(1, int(c.get("loop", 1)))
         if not messagebox.askyesno(
-                "试跑点击序列",
-                "将按顺序真实点击 %d 个步骤（共约 %d 次点击）。\n开始前请确认目标位置安全。继续？" % (
-                    len(steps), total), parent=self.root):
+                "试跑点击方案",
+                "将执行当前方案「%s」：%d 个步骤（共约 %d 次点击）。\n"
+                "开始前请确认目标位置安全。继续？" % (c.get("name", ""), len(steps), total),
+                parent=self.root):
             return
         self._apply_form()
-        self._start_click_sequence(self.rules[self.current])
+        rule = self.rules[self.current]
+        plan = self._current_click()
+        if plan is None or not plan.get("steps"):
+            return
+        with self._click_lock:
+            seq = getattr(self, "_click_seq", None)
+            if seq is not None and seq.is_alive():
+                self._log("上一段点击序列仍在执行。", "warn")
+                return
+            hwnd = int((rule.get("window") or {}).get("hwnd") or 0)
+            if rule.get("capture") != "window":
+                hwnd = 0
+            seq = ClickSequence(self, rule.get("id"), [plan], False, hwnd)
+            self._click_seq = seq
+            self._active_click_token = seq.token
+            self._active_click_points = self._click_points_of(rule)
+            seq.start()
 
     # ---------------- 屏幕框选 / 坐标拾取 ----------------
     def _overlay(self, alpha, cursor, hint):
@@ -5290,8 +5915,9 @@ class App:
             "· 只看某个位置是否变色：区域拉到 1×1 即可。\n"
             "· 弹窗默认「点击穿透」，所以既能提醒你，也不会挡住自动点击。\n"
             "· 冷却时间用来防止连续触发；「持续告警重复」可让异常一直存在时定时再提醒。\n"
-            "· 多步点击：「＋ 添加步骤」逐个添加，「拾取坐标并添加」最快；\n"
-            "  每步可设点击次数和「后等待」；「整体循环」把整段序列重复多次。\n"
+            "· 多步点击：可以建多个具名「方案」，勾选的方案按列表从上到下依次执行；\n"
+            "  每个方案里「＋ 添加步骤」逐个添加，「拾取坐标并添加」最快；每步可设点击次数和「后等待」。\n"
+            "· 键盘动作支持多步：单键写 f / f5 / enter，组合键写 ctrl+shift+s；每步可设后等待。\n"
             "· 「触发后延迟」只影响点击开始时间；弹窗/声音会立即出现。\n"
             "· 停止点击 / 暂停监控 / F12 都能中止点击序列并停止提示音。\n"
             "· F9 开始/暂停，F12 紧急停止（暂停 + 关弹窗 + 停声音 + 停点击 + 5 秒禁点）。\n"

@@ -1133,6 +1133,96 @@ def test_rule_schedule_ui():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_click_plans_and_key_steps():
+    """多点击方案（启用/排序/执行）+ 键盘多步骤。"""
+    tmp = tempfile.mkdtemp()
+    cfg_path = Path(tmp) / "config.json"
+    pw.save_config(cfg_path, pw.default_config())
+    root = tk.Tk()
+    app = pw.App(root, cfg_path)
+    calls = []
+    sent = []
+    orig_send, orig_keys = pw.send_click, pw.send_keys
+    pw.send_click = lambda x, y, b="left", d=False, t=1, s=None: calls.append((x, y))
+    pw.send_keys = lambda combo, stop_event=None: sent.append(combo) or True
+    try:
+        r = app.rules[app.current]
+        r["actions"]["popup"]["enabled"] = False
+        r["actions"]["sound"]["enabled"] = False
+        ck = pw.normalize_click({"plans": [
+            {"name": "甲", "enabled": True, "delay_ms": 0, "silent": False,
+             "steps": [{"x": 11, "y": 12, "wait_ms": 0}]},
+            {"name": "乙", "enabled": True, "delay_ms": 0, "silent": False,
+             "steps": [{"x": 21, "y": 22, "wait_ms": 0}]},
+            {"name": "丙", "enabled": False, "delay_ms": 0, "silent": False,
+             "steps": [{"x": 31, "y": 32, "wait_ms": 0}]},
+        ]})
+        r["actions"]["click"].update(ck)
+        app._refresh_plan_tree(select=0)
+        assert len(app.click_plans_tree.get_children()) == 3
+        assert app.click_plans_tree.item("2", "values")[0] == "", "未启用方案应没有勾"
+
+        # 勾选/取消“启用本方案”能真正落到当前方案
+        app.v_click.set(False)
+        app._apply_form()
+        assert app._click_plans()[0]["enabled"] is False
+        app.v_click.set(True)
+        app._apply_form()
+        assert app._click_plans()[0]["enabled"] is True
+
+        app._run_actions(r, 0.0, 0.0)
+        deadline = time.time() + 3
+        while time.time() < deadline and len(calls) < 2:
+            root.update()
+            time.sleep(0.02)
+        assert calls == [(11, 12), (21, 22)], calls
+
+        # 顺序调整：把“甲”下移后，先执行“乙”
+        calls.clear()
+        app._click_plan_idx = 0
+        app._move_plan(1)
+        assert [p["name"] for p in app._click_plans()][:2] == ["乙", "甲"]
+        app._run_actions(r, 0.0, 0.0)
+        deadline = time.time() + 3
+        while time.time() < deadline and len(calls) < 2:
+            root.update()
+            time.sleep(0.02)
+        assert calls == [(21, 22), (11, 12)], calls
+
+        # 删除方案
+        app._click_plan_idx = 0
+        app._del_plan()
+        assert len(app._click_plans()) == 2
+
+        # 键盘：两步（单键 + 组合键）
+        app.v_click.set(False)
+        r["actions"]["click"]["plans"] = [
+            dict(p, enabled=False) for p in r["actions"]["click"]["plans"]]
+        pw.normalize_click(r["actions"]["click"])
+        app._click_plan_idx = 0
+        app.v_keys.set(True)
+        app.v_kdelay.set("0")
+        app.v_kcombo.set("f")
+        app.v_kwait.set("0")
+        app._kadd()
+        app.v_kcombo.set("ctrl+s")
+        app.v_kwait.set("0")
+        app._kadd()
+        assert [s["combo"] for s in app._current_keys()["steps"]] == ["f", "ctrl+s"]
+        app._run_actions(r, 0.0, 0.0)
+        deadline = time.time() + 3
+        while time.time() < deadline and len(sent) < 2:
+            root.update()
+            time.sleep(0.02)
+        assert sent == ["f", "ctrl+s"], sent
+        assert len(app.keys_tree.get_children()) == 2
+        print("Z7. 多点击方案 + 键盘多步骤                    OK")
+    finally:
+        pw.send_click, pw.send_keys = orig_send, orig_keys
+        app.on_close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_stop_actions():
     """试跑可随时停止；暂停监控/F9/紧急停止都会停掉点击与声音。"""
     tmp = tempfile.mkdtemp()
@@ -1608,6 +1698,7 @@ if __name__ == "__main__":
     _run(test_history_and_merge)
     _run(test_dry_and_keys)
     _run(test_rule_schedule_ui)
+    _run(test_click_plans_and_key_steps)
     _run(test_stop_actions)
     _run(test_preview_and_pickers)
     _run(test_full_linkage)

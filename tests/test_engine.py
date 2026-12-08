@@ -436,6 +436,45 @@ def main():
         pw.user32.SendInput = orig_si
     print("20. SendInput structs carry real fields      OK")
 
+    # 21. 多个点击方案：只执行启用的，按列表顺序
+    stub3 = StubApp()
+    sent2 = []
+    pw.client_origin, pw.send_click = orig_origin, (
+        lambda x, y, b, d, t, s: sent2.append((x, y)))
+    plans = [
+        {"name": "A", "enabled": True, "loop": 1, "delay_ms": 0, "silent": False,
+         "steps": [{"x": 1, "y": 2, "wait_ms": 0}, {"x": 3, "y": 4, "wait_ms": 0}]},
+        {"name": "B", "enabled": False, "loop": 1, "delay_ms": 0, "silent": False,
+         "steps": [{"x": 9, "y": 9, "wait_ms": 0}]},
+        {"name": "C", "enabled": True, "loop": 1, "delay_ms": 0, "silent": False,
+         "steps": [{"x": 5, "y": 6, "wait_ms": 0}]},
+    ]
+    try:
+        ck = pw.normalize_click({"plans": plans})
+        assert len(pw.enabled_click_plans(ck)) == 2
+        assert pw.click_summary(ck) == "点击2方案/3步"
+        pw.ClickSequence(stub3, "r3", pw.enabled_click_plans(ck)).run()
+        assert sent2 == [(1, 2), (3, 4), (5, 6)], sent2
+    finally:
+        pw.client_origin, pw.send_click = orig_origin, orig_send
+    print("21. multiple click plans run in order        OK")
+
+    # 22. 键盘多步骤序列（含单键 F）
+    sent_keys = []
+    orig_keys = pw.send_keys
+    pw.send_keys = lambda combo, stop_event=None: sent_keys.append(combo) or True
+    try:
+        kcfg = {"enabled": True, "delay_ms": 0,
+                "steps": [{"combo": "f", "wait_ms": 0},
+                          {"combo": "ctrl+s", "wait_ms": 0}]}
+        nk = pw.normalize_keys(json.loads(json.dumps(kcfg)))
+        assert [s["combo"] for s in nk["steps"]] == ["f", "ctrl+s"]
+        pw.KeySequence(StubApp(), "rk", kcfg).run()
+        assert sent_keys == ["f", "ctrl+s"], sent_keys
+    finally:
+        pw.send_keys = orig_keys
+    print("22. multi-step keyboard sequence             OK")
+
     eng.stop()
     print("\nENGINE TESTS PASSED")
 
